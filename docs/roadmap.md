@@ -13,8 +13,8 @@ The first 12 development fixtures reached the scoring ceiling. A separate review
 | SQLFluff | Incorrect alias warning on a query without a join, instance 1625 | 1,727 | [14e1a23](https://github.com/sqlfluff/sqlfluff/tree/14e1a23a3166b9a645a16de96f694c77a5d4abb7) |
 
 1. The Marshmallow fixture qualified on CPU. The target rejected the original and a plausible wrong fix. The reference repair passed all 912 checks in the full suite with the target applied. [Results and reproduction](marshmallow-fixture.md)
-2. Extend the flat-file baseline to support directory listing, bounded search, nested reads and edits, and a scoped visible test command. Verify those operations in isolation before scoring.
-3. Run the frozen Q4 with thinking off on each qualified issue. Fix token and wall-time limits before the first scored run. If a repair fails, use a separate diagnostic run with the relevant filenames supplied and record whether that changes the result.
+2. The repository runner now supports directory listing, bounded search, nested reads and edits, and isolated visible pytest. Its contract checks passed for path confinement, recovery, timeouts and output limits. [Runner and reproduction](repository-pilot.md)
+3. The frozen Q4 reached the turn limit on Marshmallow after reading the faulty code, both with and without a filename hint. Both final snapshots failed the protected target. Qualify and run pvlib and SQLFluff before drawing a conclusion about recurring failures. [Marshmallow results](repository-pilot.md#marshmallow-results-on-26-november-2026)
 
 ## Decisions after validation
 
@@ -22,4 +22,4 @@ The first 12 development fixtures reached the scoring ceiling. A separate review
 - If the model finds the right files and struggles to repair them, compare the public pi specialist adapter on the same Q4, runtime, tools and budget. The published behavioral results used BF16 and vLLM. Local Q4 effectiveness is unmeasured. [Specialist model card](https://huggingface.co/harness-hub/Qwen3.8-27B-pi-adapted-GGUF)
 - Consider custom QLoRA only for a persistent, independently gradable error with suitable training data. The standard BF16 source is approximately 55.6 GB. Evaluate a trained adapter against the strongest frozen baseline before spending disk space on a standalone export. [Standard checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0)
 
-The pvlib and SQLFluff fixtures still need qualification. Model scoring awaits the isolated repository runner.
+The pvlib and SQLFluff fixtures still need qualification.

@@ -127,7 +127,7 @@ def run_pytest(snapshot, report_dir, label, selectors, *, passes=None, failure=N
     return stats
 
 
-def qualify(owner):
+def load_case(owner):
     dataset = owner / "dev.parquet"
     if sha256(dataset.read_bytes()) != DATA_SHA256:
         raise ValueError("The dataset differs from the qualified input.")
@@ -135,16 +135,31 @@ def qualify(owner):
     row, = rows
     if row["base_commit"] != BASE or row["repo"] != "marshmallow-code/marshmallow":
         raise ValueError("The benchmark row points to a different base.")
+    return row
+
+
+def base_archive(owner):
+    source = ["git", "-C", str(owner / "source")]
+    if subprocess.check_output([*source, "rev-parse", f"{BASE}^{{tree}}"]).decode().strip() != TREE:
+        raise ValueError("The Git tree does not match the qualified base.")
+    return subprocess.check_output([*source, "archive", "--format=tar", BASE])
+
+
+def extract_archive(archive, snapshot):
+    snapshot.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+        tar.extractall(snapshot, filter="data")
+
+
+def qualify(owner):
+    row = load_case(owner)
     target = row["FAIL_TO_PASS"]
     published_regressions = row["PASS_TO_PASS"]
     protected = row["test_patch"].encode("utf-8")
     reference = row["patch"].encode("utf-8")
     canary = canary_patch(row["patch"])
 
-    source = ["git", "-C", str(owner / "source")]
-    if subprocess.check_output([*source, "rev-parse", f"{BASE}^{{tree}}"]).decode().strip() != TREE:
-        raise ValueError("The Git tree does not match the qualified base.")
-    archive = subprocess.check_output([*source, "archive", "--format=tar", BASE])
+    archive = base_archive(owner)
     reports = owner / "runs"
     reports.mkdir(exist_ok=True)
     report_dir = Path(tempfile.mkdtemp(prefix="qualification-", dir=reports))
@@ -152,9 +167,7 @@ def qualify(owner):
     results = {}
     with tempfile.TemporaryDirectory(prefix="koda-marshmallow-") as work:
         snapshot = Path(work) / "base"
-        snapshot.mkdir()
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
-            tar.extractall(snapshot, filter="data")
+        extract_archive(archive, snapshot)
         fixed = Path(work) / "reference"
         wrong = Path(work) / "canary"
         shutil.copytree(snapshot, fixed)
