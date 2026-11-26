@@ -36,6 +36,16 @@ SYSTEM = (
     "when possible. Finish with STATUS: VERIFIED only after a successful visible test on "
     "your latest edit, otherwise STATUS: UNRESOLVED. Summarize the change and tests run."
 )
+REPRODUCER_PATH = "tests/test_koda_issue_reproduction.py"
+REPRODUCER_SOURCE = """from marshmallow import Schema, fields
+
+
+def test_datetime_as_list_inner_field():
+    class ExampleSchema(Schema):
+        times = fields.List(fields.DateTime())
+
+    ExampleSchema()
+"""
 
 
 class TestRunner:
@@ -188,6 +198,11 @@ def save_json(directory, name, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def install_reproducer(snapshot):
+    with (snapshot / REPRODUCER_PATH).open("x", encoding="utf-8", newline="\n") as file:
+        file.write(REPRODUCER_SOURCE)
+
+
 def grade_changes(snapshot, archive, edits, protected, runner):
     from qualify_marshmallow import apply_patch, extract_archive
 
@@ -206,7 +221,7 @@ def grade_changes(snapshot, archive, edits, protected, runner):
     return grade, "".join(changes)
 
 
-def pilot(owner, runner, file_hints=()):
+def pilot(owner, runner, file_hints=(), visible_reproducer=False):
     from qualify_marshmallow import BASE, INSTANCE, TREE, base_archive, extract_archive, load_case
     from serve import GGUF
 
@@ -227,9 +242,11 @@ def pilot(owner, runner, file_hints=()):
     logs = owner / "runs"
     logs.mkdir(exist_ok=True)
     prefix = "hinted-q4-" if file_hints else "stock-q4-"
+    if visible_reproducer:
+        prefix = "reproducer-" + prefix
     report_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
     print(f"Reports: {report_dir}", flush=True)
-    save_json(report_dir, "prompt", {"system": SYSTEM, "user": issue, "tools": TOOLS})
+    reproducer = None
     with tempfile.TemporaryDirectory(prefix="koda-repository-") as temp:
         roots = Path(temp).resolve()
         visible = roots / "visible"
@@ -239,6 +256,20 @@ def pilot(owner, runner, file_hints=()):
         save_json(report_dir, "visible-preflight", preflight)
         expected_base = {"passed": 911, "failed": 0, "errors": 0, "skipped": 0}
         check(preflight["exit_code"] == 0 and preflight["counts"] == expected_base, preflight)
+        if visible_reproducer:
+            install_reproducer(visible)
+            initial = runner.run(visible, [REPRODUCER_PATH], grade=True)
+            save_json(report_dir, "reproducer-preflight", initial)
+            check(initial["exit_code"] == 1 and "AttributeError" in initial["output"]
+                  and initial["counts"] == {"passed": 0, "failed": 1, "errors": 0, "skipped": 0}, initial)
+            reproducer = {"path": REPRODUCER_PATH,
+                          "sha256": hashlib.sha256(REPRODUCER_SOURCE.encode()).hexdigest()}
+            issue += (
+                f"\n\nA visible check for the minimal example is available at `{REPRODUCER_PATH}`. "
+                "Its initial result was a failure with AttributeError during schema construction. "
+                "You can use run_tests with that selector to check your repair."
+            )
+        save_json(report_dir, "prompt", {"system": SYSTEM, "user": issue, "tools": TOOLS})
         deadline = time.monotonic() + BUDGET["wall_seconds"]
 
         def visible_tests(snapshot, selectors):
@@ -257,6 +288,7 @@ def pilot(owner, runner, file_hints=()):
         "instance": INSTANCE, "base": BASE, "tree": TREE, "model": MODEL, "gguf_sha256": GGUF_SHA,
         "template_sha256": template, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": "off", "temperature": 0, "seed": 42, "file_hints": list(file_hints),
+        "visible_reproducer": reproducer,
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
         "tool_calls": tool_counts, "visible_verified": workspace.verified,
@@ -280,11 +312,12 @@ if __name__ == "__main__":
     parser.add_argument("--packages", required=True, help="WSL path to the locked pytest packages")
     parser.add_argument("--contracts", action="store_true")
     parser.add_argument("--file-hint", action="append", default=[], help="Add a path for a development diagnostic")
+    parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     args = parser.parse_args()
     runner = TestRunner(args.python_root, args.packages)
     if args.contracts:
         contracts(runner)
     elif args.owner_dir is not None:
-        pilot(args.owner_dir.resolve(strict=True), runner, args.file_hint)
+        pilot(args.owner_dir.resolve(strict=True), runner, args.file_hint, args.visible_reproducer)
     else:
         parser.error("Supply owner_dir or --contracts.")

@@ -14,7 +14,7 @@ The first 12 development fixtures reached the scoring ceiling. A separate review
 
 1. The Marshmallow fixture qualified on CPU. The target rejected the original and a plausible wrong fix. The reference repair passed all 912 checks in the full suite with the target applied. [Results and reproduction](marshmallow-fixture.md)
 2. The repository runner now supports directory listing, bounded search, nested reads and edits, and isolated visible pytest. Its contract checks passed for path confinement, recovery, timeouts and output limits. [Runner and reproduction](repository-pilot.md)
-3. The frozen Q4 reached the turn limit on Marshmallow after reading the faulty code, both with and without a filename hint. Both final snapshots failed the protected target. Qualify and run pvlib and SQLFluff before drawing a conclusion about recurring failures. [Marshmallow results](repository-pilot.md#marshmallow-results-on-26-november-2026)
+3. The frozen Q4 reached the turn limit on Marshmallow after reading the faulty code. A filename hint got it there earlier. A visible reproducer also prompted an immediate test run. All three attempts ended without a patch. Qualify and run pvlib and SQLFluff before drawing a conclusion about recurring failures. [Marshmallow results](repository-pilot.md#marshmallow-results-on-26-november-2026)
 
 ## Decisions after validation
 
