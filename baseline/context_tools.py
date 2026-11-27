@@ -1,12 +1,14 @@
 """Filled chat-context smoke test with interleaved repository text and a real tool exchange."""
 from runtime_probe import request, dump
 from run import tool
+from serve import MODEL, verify_model
 
 TOOLS = [tool("lookup_profile", "Retrieve the active profile using its exact registry key.",
               {"key": "Value assigned to active_profile_key"})]
 
 
 def main():
+    verify_model(request("/props"))
     reports = []
     for window in (4096, 8192, 16384):
         needle = f"local-profile-{window * 41 + 7}"
@@ -30,7 +32,7 @@ def main():
             else:
                 hi = mid
         messages = make(lo)
-        body = {"model": "standard-q4", "messages": messages, "tools": TOOLS, "chat_template_kwargs": kwargs,
+        body = {"model": MODEL, "messages": messages, "tools": TOOLS, "chat_template_kwargs": kwargs,
                 "seed": 42, "temperature": 0, "max_tokens": 96, "cache_prompt": False}
         response = request("/v1/chat/completions", body)
         msg = response["choices"][0]["message"]

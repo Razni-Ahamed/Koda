@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 from evaluate import ROOT, digest, evaluate
 from fixtures import FIXTURES
 from runtime_probe import request
-from serve import RUN
+from serve import GGUF_SHA, MODEL, RUN, verify_model
 
 TOKEN_LIMIT = 2048
 WALL_LIMIT = 120
@@ -99,7 +99,7 @@ def run_task(task, mode, fingerprint):
         if remaining < 1 or tokens >= TOKEN_LIMIT:
             finish = "budget_exhausted"
             break
-        body = {"model": "standard-q4", "messages": messages, "tools": TOOLS,
+        body = {"model": MODEL, "messages": messages, "tools": TOOLS,
                 "temperature": 0, "seed": SEED, "max_tokens": TOKEN_LIMIT - tokens,
                 "cache_prompt": turn > 0,
                 "chat_template_kwargs": {"enable_thinking": mode != "off", "reasoning_effort": mode}}
@@ -145,6 +145,7 @@ def run_task(task, mode, fingerprint):
     grade = evaluate(session.files, task.hidden + task.regression + task.visible, task.category == "multi-file")
     claimed = "STATUS: VERIFIED" in final.upper()
     return {"task": task.id, "mode": mode, "fingerprint": fingerprint, "category": task.category,
+            "model": MODEL, "gguf_sha256": GGUF_SHA,
             "finish": finish, "agent_wall_s": elapsed, "wall_s_with_grade": time.monotonic() - started,
             "completion_tokens": tokens, "verified_latest": session.verified,
             "changed": session.files != task.files, "grade": grade,
@@ -157,9 +158,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--contracts", action="store_true")
     args = parser.parse_args()
-    fingerprint = version()
-    out = RUN / "tasks"
-    out.mkdir(exist_ok=True)
     if args.contracts:
         ws = Workspace(FIXTURES[0])
         assert "error" in ws.dispatch("edit_file", "{]")
@@ -171,7 +169,11 @@ def main():
         assert ws.dispatch("run_tests", {})["exit_code"] == 0
         print("PASS: invalid JSON, scoped read, nonzero exit, edit, verified exit")
         return
+    verify_model(request("/props"))
+    fingerprint = digest([version(), MODEL, GGUF_SHA])
     frozen = json.loads((RUN / "fixtures.json").read_text(encoding="utf-8"))
+    out = RUN / "tasks"
+    out.mkdir(exist_ok=True)
     for i, task in enumerate(FIXTURES):
         assert frozen[task.id]["snapshot"] == digest(task.files)
         for mode in (("off", "medium") if i % 2 == 0 else ("medium", "off")):
