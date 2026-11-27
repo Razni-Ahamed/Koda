@@ -24,6 +24,26 @@ Uncensored Q4 with the visible reproducer and the original prompt. No run edited
 
 Neither pvlib run executed the visible reproducer. None claimed verification. Together with Marshmallow, the failure is consistent: the model reads and searches but rarely commits to an edit. The `--workflow edit-test` prompt targets that behavior.
 
+## Edit-and-test prompt results
+
+Same model, fixtures, visible reproducer and budgets, with `--workflow edit-test`. Owner folders are prefixed `reproducer-edit-test-` (off) and `medium-reproducer-edit-test-` (medium).
+
+| Fixture | Thinking | Finish | Tokens | Agent seconds | Edits | Protected grade |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| Marshmallow 1359 | Off | Turn limit | 1,299 | 49.1 | 0 | 911 pass, 1 fail |
+| Marshmallow 1359 | Medium | Token limit | 3,072 | 92.7 | 0 | 911 pass, 1 fail |
+| pvlib 1606 | Off | Turn limit | 1,071 | 45.1 | 0 | 10 pass, 1 fail |
+| pvlib 1606 | Medium | Token limit | 3,072 | 92.4 | 0 | 10 pass, 1 fail |
+| SQLFluff 1517 | Off | Context exhausted | 1,127 | 46.5 | 0 | 56 pass, 3 fail |
+| SQLFluff 1517 | Medium | Turn limit | 2,171 | 71.8 | 0 | 56 pass, 3 fail |
+
+The instruction did not help: 0 of 6 solved and no run edited a file. On Marshmallow medium it did worse than the original prompt, which had produced an edit. The traces show two separate failure modes:
+
+- **Thinking off wanders.** On pvlib the model reached the faulty function by turn 4, ran the reproducer, then spent turns 7 to 24 reading unrelated modules.
+- **Medium spends the budget on one long reasoning step.** On Marshmallow it located the binding code by turn 7, then wrote about 8,300 characters of reasoning in a single turn, partly recalling the upstream fix from memory, and ran out of its 3,072 completion tokens before editing.
+
+A prompt instruction alone does not change either behavior. The next candidates are controller-side: a per-turn reasoning cap or a larger completion budget for medium, and a nudge after several reads without an edit for thinking off.
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
