@@ -27,6 +27,9 @@ from serve import GGUF_SHA, MODEL, TEMPLATE_SHA, verify_model
 
 
 BUDGET = {"completion_tokens": 3072, "wall_seconds": 180, "turns": 24, "tool_calls": 32}
+DEFAULT_BUDGET = dict(BUDGET)
+# No token cap: generation is bounded only by the server's context window.
+MAX_BUDGET = {"completion_tokens": 10**9, "wall_seconds": 1800, "turns": 100, "tool_calls": 150}
 SYSTEM = (
     "You are maintaining a Python repository. Use the tools to locate the relevant code, "
     "make the smallest correct source change and run relevant visible tests after editing. "
@@ -234,8 +237,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     props = request("/props", timeout=10)
     slots = request("/slots", timeout=10)
     verify_model(props)
-    check(len(slots) == 1 and slots[0]["n_ctx"] == 16384 and not slots[0]["is_processing"],
-          "Expected one idle 16K slot")
+    check(len(slots) == 1 and slots[0]["n_ctx"] >= 16384 and not slots[0]["is_processing"],
+          "Expected one idle slot with at least 16K context")
     row = load_case(owner, dataset=dataset, instance=case.instance, base=case.base, repo=case.repo)
     issue = row["problem_statement"].replace("\r\n", "\n").split("\nTraceback:", 1)[0].strip()
     if case == PVLIB:
@@ -256,6 +259,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         prefix = "hinted-" + prefix
     if visible_reproducer:
         prefix = "reproducer-" + prefix
+    if BUDGET != DEFAULT_BUDGET:
+        prefix = f"max-budget-{slots[0]['n_ctx'] // 1024}k-" + prefix
     if thinking != "off":
         prefix = f"{thinking}-{prefix}"
     report_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
@@ -338,7 +343,11 @@ if __name__ == "__main__":
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
     parser.add_argument("--workflow", choices=("baseline", "edit-test"), default="baseline")
+    parser.add_argument("--max-budget", action="store_true",
+                        help="Remove the token cap (context-bound only), allow 100 turns, 150 calls, 30 minutes")
     args = parser.parse_args()
+    if args.max_budget:
+        BUDGET.update(MAX_BUDGET)
     case = CASES[args.case]
     runner = TestRunner(args.python_root, args.packages, "/work/src" if args.contracts else case.pythonpath)
     if args.contracts:

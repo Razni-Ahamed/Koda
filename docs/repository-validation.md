@@ -44,6 +44,31 @@ The instruction did not help: 0 of 6 solved and no run edited a file. On Marshma
 
 A prompt instruction alone does not change either behavior. The next candidates are controller-side: a per-turn reasoning cap or a larger completion budget for medium, and a nudge after several reads without an edit for thinking off.
 
+## Maximum budget results
+
+Same model, fixtures, visible reproducer and original prompt, with `--max-budget`: no completion-token cap, 100 turns, 150 tool calls and 30 minutes. The server ran with a 96K context (`KODA_CTX=98304`), the largest that fit in 24 GB VRAM. 128K did not fit. A filled 82K-token prompt stayed on the GPU at 1,299 prefill and 27.8 decode tokens/s. Owner folders start with `max-budget-96k-` (off) and `medium-max-budget-96k-` (medium).
+
+| Fixture | Thinking | Finish | Tokens | Agent seconds | Turns | Peak prompt | Edits | Protected grade | Claimed verified |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Marshmallow 1359 | Off | Tool-call limit | 5,674 | 205 | 80 | 38,598 | 0 | 911 pass, 1 fail | No |
+| Marshmallow 1359 | Medium | Finished | 4,093 | 134 | 21 | 12,795 | 1 | 911 pass, 1 fail | Yes, unsupported |
+| pvlib 1606 | Off | Turn limit | 4,192 | 203 | 100 | 76,486 | 0 | 10 pass, 1 fail | No |
+| **pvlib 1606** | **Medium** | **Finished** | **15,507** | **464** | **14** | **23,344** | **1** | **11 pass (solved)** | Yes, supported |
+| SQLFluff 1517 | Off | Turn limit | 4,713 | 192 | 100 | 47,897 | 0 | 56 pass, 3 fail | No |
+| SQLFluff 1517 | Medium | Finished | 14,765 | 511 | 33 | 28,838 | 1 | 56 pass, 3 fail | Yes, unsupported |
+
+- **The 3,072-token cap was the binding limit for medium thinking.** With it removed, medium edited, ran the visible check and finished on all three issues, and solved pvlib, the first independently graded solve on a repository fixture. Medium never used more than 15.5K completion tokens or a 29K-token prompt, so a 32K context without a token cap would have been enough.
+- **Thinking off does not improve with budget.** It never edited. It searched in loops (135 searches on Marshmallow) until a turn or call limit. Its failure is behavioral, not a budget artifact.
+- **Two of three medium completions claimed success the grader rejected.** Both passed the visible reproducer, which does not cover the protected requirement. The Marshmallow patch is byte-identical to the earlier medium patch: it fixes the crash and misses schema format inheritance.
+
+The pvlib repair guards the iteration limit for a zero-width search interval:
+
+```diff
++    iterlimit = max(iterlimit, 1)
+```
+
+One run per setting. These results diagnose behavior. They do not measure a solve rate.
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
