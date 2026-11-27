@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 import difflib
 import hashlib
 import json
@@ -14,6 +15,7 @@ import time
 from urllib.error import HTTPError, URLError
 
 from repo_workspace import TOOLS, Workspace
+from repository_cases import CASES, MARSHMALLOW, PVLIB, SQLFLUFF
 
 
 HERE = Path(__file__).resolve().parent
@@ -33,22 +35,19 @@ SYSTEM = (
     "when possible. Finish with STATUS: VERIFIED only after a successful visible test on "
     "your latest edit, otherwise STATUS: UNRESOLVED. Summarize the change and tests run."
 )
-REPRODUCER_PATH = "tests/test_koda_issue_reproduction.py"
-REPRODUCER_SOURCE = """from marshmallow import Schema, fields
-
-
-def test_datetime_as_list_inner_field():
-    class ExampleSchema(Schema):
-        times = fields.List(fields.DateTime())
-
-    ExampleSchema()
-"""
+EDIT_TEST = (
+    " Run the visible reproduction first when one is supplied. Once you have seen a failing check "
+    "and the responsible code, make a small testable edit before searching more widely. "
+    "Rerun the reproduction and a nearby regression check. Use any failure to revise your edit. "
+    "In your final response, name exactly what you tested and identify any remaining uncertainty."
+)
 
 
 class TestRunner:
-    def __init__(self, python_root, packages):
+    def __init__(self, python_root, packages, pythonpath="/work/src"):
         self.python_root = python_root
         self.packages = packages
+        self.pythonpath = pythonpath
         self.cmd = ["wsl", "-d", "Ubuntu", "--exec", "/usr/bin/python3", "-I",
                     linux_path(HERE / "repo_test_worker.py")]
 
@@ -57,6 +56,7 @@ class TestRunner:
             return {"exit_code": 124, "timed_out": True, "output": "Time budget exhausted."}
         payload = {
             "python_root": self.python_root, "packages": self.packages,
+            "pythonpath": self.pythonpath,
             "snapshot": linux_path(snapshot.resolve()), "selectors": selectors,
             "seconds": seconds, "grade": grade,
         }
@@ -123,11 +123,19 @@ def contracts(runner):
         result = ws.dispatch("run_tests", {"selector": "tests/test_calc.py::test_output"})
         check(result["exit_code"] == 1 and result["output_truncated"], result)
         check(ws.dispatch("run_tests", selector)["exit_code"] == 0, "Recovery after timeout and long output")
+        nested = root / "src/tests"
+        nested.mkdir()
+        (nested / "test_api.py").write_text("CHECK = 1\n", encoding="utf-8")
+        package = Workspace(root, runner.run, "src", "src/tests")
+        path = "src/tests/test_api.py"
+        check("text" in package.dispatch("read_file", {"path": path, "start_line": 1}), "Nested test read")
+        check("error" in package.dispatch("edit_file", {"path": path, "old": "1", "new": "2"}),
+              "Accepted an edit to tests inside a source package")
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
-def run_agent(workspace, issue, context, thinking):
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": issue}]
+def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM):
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": issue}]
     mode = {"enable_thinking": thinking != "off", "reasoning_effort": thinking}
     start = time.monotonic()
     deadline = start + BUDGET["wall_seconds"]
@@ -141,7 +149,7 @@ def run_agent(workspace, issue, context, thinking):
         if remaining < 1 or tokens >= BUDGET["completion_tokens"]:
             finish = "budget_exhausted"
             break
-        body = {"model": MODEL, "messages": messages, "tools": TOOLS,
+        body = {"model": MODEL, "messages": messages, "tools": tools,
                 "temperature": 0, "seed": 42, "cache_prompt": turn > 0,
                 "chat_template_kwargs": mode}
         record = {"turn": turn + 1, "calls": []}
@@ -196,12 +204,12 @@ def save_json(directory, name, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def install_reproducer(snapshot):
-    with (snapshot / REPRODUCER_PATH).open("x", encoding="utf-8", newline="\n") as file:
-        file.write(REPRODUCER_SOURCE)
+def install_reproducer(snapshot, case=MARSHMALLOW):
+    with (snapshot / case.repro_path).open("x", encoding="utf-8", newline="\n") as file:
+        file.write(case.reproducer)
 
 
-def grade_changes(snapshot, archive, edits, protected, runner):
+def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
     from qualify_marshmallow import apply_patch, extract_archive
 
     extract_archive(archive, snapshot)
@@ -215,26 +223,35 @@ def grade_changes(snapshot, archive, edits, protected, runner):
                                                fromfile=f"a/{file}", tofile=f"b/{file}"))
             path.write_text(updated, encoding="utf-8", newline="\n")
     apply_patch(snapshot, protected)
-    grade = runner.run(snapshot, ["tests"], seconds=35, grade=True)
+    grade = runner.run(snapshot, [suite], seconds=35, grade=True)
     return grade, "".join(changes)
 
 
-def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="off"):
-    from qualify_marshmallow import BASE, INSTANCE, TREE, base_archive, extract_archive, load_case
+def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visible_reproducer=False, thinking="off",
+          workflow="baseline"):
+    from qualify_marshmallow import base_archive, extract_archive, load_case
 
     props = request("/props", timeout=10)
     slots = request("/slots", timeout=10)
     verify_model(props)
     check(len(slots) == 1 and slots[0]["n_ctx"] == 16384 and not slots[0]["is_processing"],
           "Expected one idle 16K slot")
-    row = load_case(owner)
+    row = load_case(owner, dataset=dataset, instance=case.instance, base=case.base, repo=case.repo)
     issue = row["problem_statement"].replace("\r\n", "\n").split("\nTraceback:", 1)[0].strip()
+    if case == PVLIB:
+        issue = issue.split("\nError:", 1)[0].strip()
+    if case == SQLFLUFF:
+        issue = issue.split("\nTraceback (most recent call last):", 1)[0].rstrip() + "\n```\nDialect: ANSI."
     if file_hints:
         issue += "\n\nRelevant file paths for this development diagnostic: " + ", ".join(file_hints)
-    archive = base_archive(owner)
+    archive = base_archive(owner, case.base, case.tree)
     logs = owner / "runs"
     logs.mkdir(exist_ok=True)
     prefix = f"{MODEL}-"
+    system = SYSTEM
+    if workflow == "edit-test":
+        prefix = "edit-test-" + prefix
+        system += EDIT_TEST
     if file_hints:
         prefix = "hinted-" + prefix
     if visible_reproducer:
@@ -249,43 +266,48 @@ def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="o
         visible = roots / "visible"
         extract_archive(archive, visible)
         check(not (visible / ".git").exists(), "Workspace contains Git metadata")
-        preflight = runner.run(visible, ["tests"], grade=True)
+        preflight = runner.run(visible, [case.suite], grade=True)
         save_json(report_dir, "visible-preflight", preflight)
-        expected_base = {"passed": 911, "failed": 0, "errors": 0, "skipped": 0}
+        expected_base = {"passed": case.visible_count, "failed": 0, "errors": 0, "skipped": 0}
         check(preflight["exit_code"] == 0 and preflight["counts"] == expected_base, preflight)
         if visible_reproducer:
-            install_reproducer(visible)
-            initial = runner.run(visible, [REPRODUCER_PATH], grade=True)
+            install_reproducer(visible, case)
+            initial = runner.run(visible, [case.repro_path], grade=True)
             save_json(report_dir, "reproducer-preflight", initial)
-            check(initial["exit_code"] == 1 and "AttributeError" in initial["output"]
+            check(initial["exit_code"] == 1 and case.error in initial["output"]
                   and initial["counts"] == {"passed": 0, "failed": 1, "errors": 0, "skipped": 0}, initial)
-            reproducer = {"path": REPRODUCER_PATH,
-                          "sha256": hashlib.sha256(REPRODUCER_SOURCE.encode()).hexdigest()}
+            reproducer = {"path": case.repro_path,
+                          "sha256": hashlib.sha256(case.reproducer.encode()).hexdigest()}
+            detail = "AttributeError during schema construction" if case == MARSHMALLOW else case.error
             issue += (
-                f"\n\nA visible check for the minimal example is available at `{REPRODUCER_PATH}`. "
-                "Its initial result was a failure with AttributeError during schema construction. "
+                f"\n\nA visible check for the minimal example is available at `{case.repro_path}`. "
+                f"Its initial result was a failure with {detail}. "
                 "You can use run_tests with that selector to check your repair."
             )
-        save_json(report_dir, "prompt", {"system": SYSTEM, "user": issue, "tools": TOOLS})
+        tools = deepcopy(TOOLS)
+        if case != MARSHMALLOW:
+            properties = tools[-1]["function"]["parameters"]["properties"]
+            properties["selector"]["description"] = f"Relative path under {case.tests}/ with optional pytest node ID"
+        save_json(report_dir, "prompt", {"system": system, "user": issue, "tools": tools})
         deadline = time.monotonic() + BUDGET["wall_seconds"]
 
         def visible_tests(snapshot, selectors):
             return runner.run(snapshot, selectors, seconds=min(18, math.floor(deadline - time.monotonic() - 5)))
 
-        workspace = Workspace(visible, visible_tests)
-        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking)
+        workspace = Workspace(visible, visible_tests, case.editable, case.tests)
+        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
-                                     row["test_patch"].encode("utf-8"), runner)
+                                     row["test_patch"].encode("utf-8"), runner, case.suite)
     counts = grade.get("counts")
-    protected_passed = grade["exit_code"] == 0 and counts == dict(expected_base, passed=912)
+    protected_passed = grade["exit_code"] == 0 and counts == dict(expected_base, passed=case.protected_count)
     claimed = "STATUS: VERIFIED" in final.upper()
     tool_counts = dict(Counter(call["name"] for turn in trace for call in turn["calls"]))
     summary = {
-        "instance": INSTANCE, "base": BASE, "tree": TREE, "model": MODEL, "gguf_sha256": GGUF_SHA,
+        "instance": case.instance, "base": case.base, "tree": case.tree, "model": MODEL, "gguf_sha256": GGUF_SHA,
         "template_sha256": TEMPLATE_SHA, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
-        "visible_reproducer": reproducer,
+        "visible_reproducer": reproducer, "workflow": workflow,
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
         "reasoning_turns": sum(bool(turn.get("message", {}).get("reasoning_content")) for turn in trace),
@@ -309,15 +331,23 @@ if __name__ == "__main__":
     parser.add_argument("--python-root", required=True, help="WSL path to a dedicated Python 3.12 distribution")
     parser.add_argument("--packages", required=True, help="WSL path to the locked pytest packages")
     parser.add_argument("--contracts", action="store_true")
+    parser.add_argument("--case", choices=CASES, default="marshmallow-1359")
+    parser.add_argument("--dataset", type=Path, help="Reuse a pinned SWE-bench Lite dev parquet")
+    parser.add_argument("--qualify", action="store_true", help="Check the case on original, reference and wrong repairs")
     parser.add_argument("--file-hint", action="append", default=[], help="Add a path for a development diagnostic")
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
+    parser.add_argument("--workflow", choices=("baseline", "edit-test"), default="baseline")
     args = parser.parse_args()
-    runner = TestRunner(args.python_root, args.packages)
+    case = CASES[args.case]
+    runner = TestRunner(args.python_root, args.packages, "/work/src" if args.contracts else case.pythonpath)
     if args.contracts:
         contracts(runner)
+    elif args.qualify and args.owner_dir is not None:
+        from qualify_cases import qualify
+        qualify(args.owner_dir.resolve(strict=True), args.dataset, case, runner)
     elif args.owner_dir is not None:
-        pilot(args.owner_dir.resolve(strict=True), runner, file_hints=args.file_hint,
-              visible_reproducer=args.visible_reproducer, thinking=args.thinking)
+        pilot(args.owner_dir.resolve(strict=True), runner, case=case, dataset=args.dataset, file_hints=args.file_hint,
+              visible_reproducer=args.visible_reproducer, thinking=args.thinking, workflow=args.workflow)
     else:
         parser.error("Supply owner_dir or --contracts.")

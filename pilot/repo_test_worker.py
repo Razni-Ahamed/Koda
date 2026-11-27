@@ -40,7 +40,8 @@ def run(job):
             "--ro-bind", job["packages"], "/opt/koda-packages",
             "--ro-bind", job["snapshot"], "/work", "--chdir", "/work",
             "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp",
-            "--setenv", "PYTHONPATH", "/work/src", "--setenv", "PYTHONUTF8", "1",
+            "--setenv", "PYTHONPATH", job.get("pythonpath", "/work/src"), "--setenv", "PYTHONUTF8", "1",
+            "--setenv", "OPENBLAS_NUM_THREADS", "1", "--setenv", "OMP_NUM_THREADS", "1",
             "--setenv", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1",
         ]
         if job["grade"]:

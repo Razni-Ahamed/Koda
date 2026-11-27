@@ -36,10 +36,11 @@ TEXT_BYTES = 256 * 1024
 
 
 class Workspace:
-    def __init__(self, root, test_runner, editable_prefix="src"):
+    def __init__(self, root, test_runner, editable_prefix="src", test_prefix="tests"):
         self.root = root.resolve()
         self.test_runner = test_runner
         self.editable = self.root / editable_prefix
+        self.tests = self.root / test_prefix
         self.read = set()
         self.edits = {}
         self.verified = False
@@ -118,8 +119,8 @@ class Workspace:
 
     def edit_file(self, path, old, new):
         file = self.path(path)
-        if not file.is_relative_to(self.editable) or file.suffix != ".py":
-            raise ValueError("Only Python source files under src can be edited in this pilot.")
+        if not file.is_relative_to(self.editable) or file.is_relative_to(self.tests) or file.suffix != ".py":
+            raise ValueError("Only Python source files outside the test directory can be edited.")
         if file not in self.read:
             raise ValueError("Read the current file before editing it.")
         contents = self.text(file)
@@ -137,9 +138,8 @@ class Workspace:
     def run_tests(self, selector):
         path, _, node = selector.partition("::")
         selected = self.path(path)
-        tests = self.root / "tests"
-        if not selected.is_relative_to(tests) or (node and not selected.is_file()):
-            raise ValueError("Select tests or a pytest node ID under tests/.")
+        if not selected.is_relative_to(self.tests) or (node and not selected.is_file()):
+            raise ValueError(f"Select a pytest path under {self.relative(self.tests)}/.")
         safe_selector = self.relative(selected) + (f"::{node}" if node else "")
         result = self.test_runner(self.root, [safe_selector])
         self.verified = result["exit_code"] == 0

@@ -1,0 +1,53 @@
+# Repository validation on the uncensored Q4
+
+## Fixture selection
+
+The pvlib task uses golden-section search with equal bounds. The protected target extends an existing vector test, so the test count stays at 11 after applying the benchmark patch. For SQLFluff, instance 1625 asks for an alias warning to disappear. Its reference changes only the wording, and its target checks that exact wording. Using it to measure whether Koda implements the reported behavior would penalize a reasonable repair. The replacement is the lowest-numbered remaining SQLFluff development instance, 1517. A repeated SQL statement terminator causes a parser crash. Its protected test includes six parameter combinations and specifies diagnostic wording. [Pinned SWE-bench Lite data](https://huggingface.co/datasets/SWE-bench/SWE-bench_Lite/tree/b0dde1093fe417d83b7184254edf8199c1f0dff5)
+
+| Fixture | Base commit | Suite | Original | Reference | Plausible wrong repair |
+| --- | --- | --- | --- | --- | --- |
+| pvlib 1606 | [c78b50f](https://github.com/pvlib/pvlib-python/tree/c78b50f4337ecbe536a961336ca91a1176efc0e8) | Complete tools test module | 10 pass, 1 fail | 11 pass | 10 pass, 1 fail |
+| SQLFluff 1517 | [304a197](https://github.com/sqlfluff/sqlfluff/tree/304a197829f98e7425a46d872ada73176137e5ae) | Complete ANSI test module | 56 pass, 3 fail | 59 pass | 56 pass, 3 fail |
+
+Both untouched visible modules passed on all three variants, with 11 pvlib checks and 53 SQLFluff checks. Each extra visible reproducer failed on the original and passed on both proposed repairs. The wrong pvlib repair returned the lower bounds for the entire vector if any interval was empty. The wrong SQLFluff repair produced a generic parse error. The protected tests caught both. These counts cover the named modules. Each grading run starts from a fresh export and takes only source edits from the model’s working copy.
+
+## Baseline prompt results
+
+Uncensored Q4 with the visible reproducer and the original prompt. No run edited a file, so every protected grade equals the original code's result.
+
+| Fixture | Thinking | Finish | Tokens | Agent seconds | Tool calls | Protected grade | Owner folder |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| pvlib 1606 | Off | Turn limit | 1,103 | 46.4 | 17 read, 8 search | 10 pass, 1 fail | `reproducer-uncensored-q4-3t90bmc5` |
+| pvlib 1606 | Medium | Token limit | 3,072 | 94.1 | 3 read, 2 search | 10 pass, 1 fail | `medium-reproducer-uncensored-q4-u_310aj0` |
+| SQLFluff 1517 | Off | Turn limit | 1,153 | 48.7 | 21 read, 2 search, 1 list, 1 test | 56 pass, 3 fail | `reproducer-uncensored-q4-x3nhn_hz` |
+| SQLFluff 1517 | Medium | Token limit | 3,072 | 104.8 | 8 read, 7 search, 1 list, 1 test | 56 pass, 3 fail | `medium-reproducer-uncensored-q4-m3n8lpgw` |
+
+Neither pvlib run executed the visible reproducer. None claimed verification. Together with Marshmallow, the failure is consistent: the model reads and searches but rarely commits to an edit. The `--workflow edit-test` prompt targets that behavior.
+
+## Replay
+
+Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
+
+```powershell
+$case = 'pvlib-1606'  # or sqlfluff-1517
+$owner = "evaluation-owner/$case"
+$dataset = 'evaluation-owner/marshmallow-1359/dev.parquet'
+$python = 'evaluation-owner/marshmallow-1359/.venv/Scripts/python.exe'
+$requirements = (wsl -d Ubuntu --exec wslpath -a (Resolve-Path "pilot/$case-requirements.txt").Path).Trim()
+wsl -d Ubuntu --exec "$pythonRoot/bin/python3.12" -m pip install --only-binary=:all: --target $packages -r $requirements
+```
+
+Use a separate package directory per case. SQLFluff discovers its bundled plugin through package metadata. In a disposable clean export of the pinned SQLFluff revision run the following command from its root in WSL. It installs the entry-point metadata in the package directory. The sandbox imports SQLFluff’s Python code from the candidate checkout.
+
+```bash
+PYTHONPATH="$packages" "$pythonRoot/bin/python3.12" setup.py egg_info --egg-base "$packages"
+```
+
+```powershell
+$options = @($owner, '--case', $case, '--dataset', $dataset, '--python-root', $pythonRoot, '--packages', $packages)
+& $python pilot/run_repository.py @options --qualify
+& $python pilot/run_repository.py @options --visible-reproducer --thinking off
+& $python pilot/run_repository.py @options --visible-reproducer --thinking medium
+```
+
+The source tree and benchmark row are verified before use. The prompt retains the reported example and drops the path-bearing stack trace. An issue-derived visible check is available to the model. The independent grader runs the full affected test module, including the benchmark patch. Both reasoning modes use one 16K slot, temperature zero, seed 42, 3,072 generated tokens, 180 seconds, 24 turns and 32 executed calls. The model sees only read-only test files, including when the tests live inside the package.
