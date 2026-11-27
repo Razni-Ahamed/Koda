@@ -27,7 +27,6 @@ MODEL = "standard-q4"
 TEMPLATE_SHA = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
 GGUF_SHA = "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520"
 BUDGET = {"completion_tokens": 3072, "wall_seconds": 180, "turns": 24, "tool_calls": 32}
-MODE = {"enable_thinking": False, "reasoning_effort": "off"}
 SYSTEM = (
     "You are maintaining a Python repository. Use the tools to locate the relevant code, "
     "make the smallest correct source change and run relevant visible tests after editing. "
@@ -129,8 +128,9 @@ def contracts(runner):
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
-def run_agent(workspace, issue, context):
+def run_agent(workspace, issue, context, thinking):
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": issue}]
+    mode = {"enable_thinking": thinking != "off", "reasoning_effort": thinking}
     start = time.monotonic()
     deadline = start + BUDGET["wall_seconds"]
     tokens = 0
@@ -145,7 +145,7 @@ def run_agent(workspace, issue, context):
             break
         body = {"model": MODEL, "messages": messages, "tools": TOOLS,
                 "temperature": 0, "seed": 42, "cache_prompt": turn > 0,
-                "chat_template_kwargs": MODE}
+                "chat_template_kwargs": mode}
         record = {"turn": turn + 1, "calls": []}
         trace.append(record)
         try:
@@ -221,7 +221,7 @@ def grade_changes(snapshot, archive, edits, protected, runner):
     return grade, "".join(changes)
 
 
-def pilot(owner, runner, file_hints=(), visible_reproducer=False):
+def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="off"):
     from qualify_marshmallow import BASE, INSTANCE, TREE, base_archive, extract_archive, load_case
     from serve import GGUF
 
@@ -244,6 +244,8 @@ def pilot(owner, runner, file_hints=(), visible_reproducer=False):
     prefix = "hinted-q4-" if file_hints else "stock-q4-"
     if visible_reproducer:
         prefix = "reproducer-" + prefix
+    if thinking != "off":
+        prefix = f"{thinking}-{prefix}"
     report_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
     print(f"Reports: {report_dir}", flush=True)
     reproducer = None
@@ -276,7 +278,7 @@ def pilot(owner, runner, file_hints=(), visible_reproducer=False):
             return runner.run(snapshot, selectors, seconds=min(18, math.floor(deadline - time.monotonic() - 5)))
 
         workspace = Workspace(visible, visible_tests)
-        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"])
+        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
                                      row["test_patch"].encode("utf-8"), runner)
@@ -287,10 +289,11 @@ def pilot(owner, runner, file_hints=(), visible_reproducer=False):
     summary = {
         "instance": INSTANCE, "base": BASE, "tree": TREE, "model": MODEL, "gguf_sha256": GGUF_SHA,
         "template_sha256": template, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
-        "budget": BUDGET, "thinking": "off", "temperature": 0, "seed": 42, "file_hints": list(file_hints),
+        "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
         "visible_reproducer": reproducer,
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
+        "reasoning_turns": sum(bool(turn.get("message", {}).get("reasoning_content")) for turn in trace),
         "tool_calls": tool_counts, "visible_verified": workspace.verified,
         "protected_passed": protected_passed,
         "solved": bool(patch) and protected_passed and finish == "terminal" and elapsed <= BUDGET["wall_seconds"],
@@ -313,11 +316,13 @@ if __name__ == "__main__":
     parser.add_argument("--contracts", action="store_true")
     parser.add_argument("--file-hint", action="append", default=[], help="Add a path for a development diagnostic")
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
+    parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
     args = parser.parse_args()
     runner = TestRunner(args.python_root, args.packages)
     if args.contracts:
         contracts(runner)
     elif args.owner_dir is not None:
-        pilot(args.owner_dir.resolve(strict=True), runner, args.file_hint, args.visible_reproducer)
+        pilot(args.owner_dir.resolve(strict=True), runner, file_hints=args.file_hint,
+              visible_reproducer=args.visible_reproducer, thinking=args.thinking)
     else:
         parser.error("Supply owner_dir or --contracts.")

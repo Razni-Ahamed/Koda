@@ -36,6 +36,7 @@ The runner checks the model file hash and chat template before starting. The fir
 | Stock Q4, issue and checkout | 15,845 | 1,249 | 48.641 s | 29 | 24-turn limit | 911 passed, 1 failed |
 | Stock Q4, development diagnostic with the relevant filename supplied | 14,649 | 1,182 | 45.734 s | 26 | 24-turn limit | 911 passed, 1 failed |
 | Stock Q4, visible bug reproduction | 13,812 | 1,118 | 45.265 s | 26 | 24-turn limit | 911 passed, 1 failed |
+| Stock Q4, visible bug reproduction with medium thinking | 4,600 | 1,923 | 62.797 s | 8 | Final response | 911 passed, 1 failed |
 
 The unhinted model found the relevant file on turn 3 and read the faulty code on turn 4. The diagnostic read the same region on turn 2. In both cases the model continued paging through the file, made zero edits and invoked zero visible tests. Both final snapshots therefore reproduced the original protected failure. Supplying the path shortened initial discovery by two turns without changing the outcome.
 
@@ -50,3 +51,13 @@ Append `--visible-reproducer` to the stock command to expose a test built from t
 The test checks that a schema can construct a list whose inner field is a DateTime. The original failed it. The reference repair and the incomplete repair both passed it. The independent protected suite still uses the original 912 cases and rejects the incomplete repair.
 
 With the reproducer available, Qwen called it on turn 1, received the failing traceback from pytest, and read the faulty code on turn 2. It used the remaining turns searching and reading, with no source edit or subsequent test call. The visible reproduction elicited test execution and provided a faster route to the faulty code. The protected outcome remained a failure. This comparison covers one development issue and one run per setting.
+
+### Reasoning mode
+
+Append `--visible-reproducer --thinking medium` for the paired reasoning-mode comparison. The default is `--thinking off`. The runner sends the selected mode through the same Qwen chat template and records how many responses contain reasoning. Both modes share the same completion-token cap, including reasoning tokens counted by the server, and the same time, turn and tool-call limits.
+
+On 27 November 2026, the medium-thinking run used the same visible reproduction, prompt, model, tool schemas and budgets as the thinking-off run. It returned reasoning in seven responses, edited one file on turn 4 and reran the targeted visible test on turn 5. Both that test and the full visible suite passed. The final response marked the repair verified.
+
+The candidate stopped the crash by falling back to the default format when a container lacked schema options. The protected test failed because nested fields must inherit a format configured on their schema. A separate check confirmed that an explicit field format still worked on the original, reference repair and candidate. The visible and protected suites each contain 911 upstream tests and their own additional check. The protected failure invalidated the completion claim.
+
+Medium thinking improved the repair workflow on this development case. Both modes still scored zero solves. Use the same controlled comparison on the next qualified cases to see whether the workflow improvement leads to more correct patches.
