@@ -130,6 +130,51 @@ Both arms ran on separate server sessions so no prompt cache crossed arms. Think
 
 Three fixtures cannot resolve differences of this size. Expanding the development set comes before any further comparison of weights.
 
+## Development set expansion
+
+Ten more SWE-bench Lite development instances joined the three above (commit `5115f98`), giving 13 fixtures from five repositories. These are **issue-only** cases: the model receives the problem statement with no visible reproducer, and qualification has two controls instead of three. In the grading sandbox the named test module passes on the base revision, and the protected module fails before the reference repair and passes after it. There is no hand-written wrong repair. Earlier runs used `--visible-reproducer`. Runs on the full set omit it so all 13 cases see the same kind of prompt.
+
+| Fixture | Protected module | Visible → protected passes | Package environment |
+| --- | --- | --- | --- |
+| pvlib 1072 | `pvlib/tests/test_temperature.py` | 17 → 19 | `pvlib-dev-v1` |
+| pvlib 1154 | `pvlib/tests/test_irradiance.py` | 88 → 88 (10 skipped) | `pvlib-dev-v1` |
+| pvlib 1707 | `pvlib/tests/test_iam.py` | 30 → 31 | `pvlib-dev-v1` |
+| pvlib 1854 | `pvlib/tests/test_pvsystem.py` | 281 → 282 | `pvlib-dev-v1` |
+| pydicom 1139 | `pydicom/tests/test_valuerep.py` | 38 → 41 | `pytest7-v1` |
+| pydicom 1256 | `pydicom/tests/test_json.py` | 22 → 23 | `repo-pytest-v1` |
+| pydicom 1413 | `pydicom/tests/test_valuerep.py` | 266 → 304 | `pytest7-v1` |
+| pydicom 1694 | `pydicom/tests/test_json.py` | 26 → 27 | `repo-pytest-v1` |
+| astroid 1196 | `tests/unittest_python3.py` | 24 → 26 | `astroid-v1` |
+| astroid 1866 | `tests/unittest_brain_builtin.py` | 14 → 16 | `astroid-v1` |
+
+New environments, each installed with `pip install --only-binary=:all: --target` from a pinned file: `pvlib-dev-v1` from [`pilot/pvlib-dev-requirements.txt`](../pilot/pvlib-dev-requirements.txt) (the pvlib 1606 pins plus `pytest-mock`), `pytest7-v1` from [`pilot/pytest7-requirements.txt`](../pilot/pytest7-requirements.txt) (pytest 7.4.4, which still runs the nose-style `setup` methods in older pydicom tests), and `astroid-v1` from [`pilot/astroid-requirements.txt`](../pilot/astroid-requirements.txt). The sandbox disables plugin autoload, so a case lists the plugins it needs (`pytest_mock` for pvlib) and the worker passes them with `-p`.
+
+### Thirteen-fixture run (in progress)
+
+[`pilot/run_suite.ps1`](../pilot/run_suite.ps1) runs every fixture per arm, starts and stops the server itself, and skips cases the arm has already completed. Arm A is the current incumbent: uncensored Q4, medium thinking, issue only, `--max-budget`, `--loop-guard`, 96K context. Arm B is the standard Q4 with the pi adapter and thinking off. The run was paused on 28 November after nine arm-A cases. The interrupted pydicom 1256 folder has no summary and does not count.
+
+| Fixture | Finish | Solved | Tokens | Agent seconds | Turns | Files edited | Protected grade | Claimed verified | Loop flags |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| astroid 1196 | Wall timeout | no | 24,399 | 1,800 | 60 | 2 | 23 pass, 3 fail | no | – |
+| astroid 1866 | Finished | no | 1,534 | 54 | 12 | 1 | 15 pass, 1 fail | yes, unsupported | – |
+| Marshmallow 1359 | Turn limit | no | 6,124 | 255 | 100 | 0 | 911 pass, 1 fail | no | – |
+| pvlib 1072 | Finished | **yes** | 8,570 | 276 | 18 | 1 | 19 pass | yes | – |
+| pvlib 1154 | Wall timeout | no | 12,432 | 1,800 | 15 | 1 | **88 pass** | no | – |
+| pvlib 1606 | Loop stop | no | 9,050 | 324 | 35 | 0 | 10 pass, 1 fail | no | 27, 31, 33–35 |
+| pvlib 1707 | Finished | no | 46,301 | 1,470 | 22 | 1 | 30 pass, 1 fail | no | – |
+| pvlib 1854 | Wall timeout | no | 6,119 | 1,800 | 25 | 1 | **282 pass** | no | – |
+| pydicom 1139 | Finished | no | 2,112 | 72 | 16 | 1 | 39 pass, 2 fail | yes, unsupported | – |
+
+- **1/9 solved, but 3/9 patches are correct.** pvlib 1154 and 1854 pass the full protected module, yet the run hit the 30-minute limit before the model finished, so the strict rule does not count them.
+- **Runaway reasoning turns consume the wall clock.** astroid 1196's last turn generated about 29,000 tokens before the client timeout. pvlib 1154 used 30 minutes in only 15 turns. With no per-turn cap, one turn can take most of the budget. The server cancelled the abandoned request when the client disconnected, so the next case was unaffected.
+- **Without the visible reproducer, pvlib 1606 was not solved.** The loop guard stopped it at turn 35 without an edit. Earlier solves of this fixture all had the reproducer.
+
+Remaining: arm A on pydicom 1256, 1413, 1694 and SQLFluff 1517, then all 13 in arm B. Resume with `powershell -File pilot/run_suite.ps1`.
+
+### Rejected candidates
+
+Rejected candidates: marshmallow 1343 (2.x imports `collections.Mapping`, removed in Python 3.10), astroid 1268 and 1978 (one test already fails on Python 3.12 at the base), pydicom 901 and SQLFluff 1733 (the protected test is a new file, so no visible module exists at the base), SQLFluff 2419 (wording-only, like 1625), pyvista 4315 (needs VTK).
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
