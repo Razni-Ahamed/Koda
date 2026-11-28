@@ -2,9 +2,10 @@
 
 import json
 from pathlib import PurePosixPath
+import re
 
 
-def tool(name, description, **fields):
+def tool(name, description, /, **fields):
     properties = {
         key: {"description": detail, "type": "integer" if key == "start_line" else "string"}
         for key, detail in fields.items()
@@ -29,19 +30,28 @@ TOOLS = [
     tool("run_tests", "Run repository tests and return the exit code and bounded output.",
          selector="Use tests for the suite, or a relative tests/ path with optional pytest node ID"),
 ]
+# Opt-in: lets the model write its own checks. Never graded and never copied into the candidate patch.
+WRITE_TEST = tool("write_test", "Create or replace your own pytest file test_koda_check_<name>.py in the test "
+                  "directory, then run it with run_tests.",
+                  name="Lowercase letters, digits or underscores, at most 40 characters",
+                  content="Complete Python source of the test file")
 SCHEMAS = {
-    spec["function"]["name"]: spec["function"]["parameters"]["properties"] for spec in TOOLS
+    spec["function"]["name"]: spec["function"]["parameters"]["properties"] for spec in TOOLS + [WRITE_TEST]
 }
 TEXT_BYTES = 256 * 1024
+CHECK_BYTES = 32 * 1024
 
 
 class Workspace:
-    def __init__(self, root, test_runner, editable_prefix="src"):
+    def __init__(self, root, test_runner, editable_prefix="src", test_prefix="tests", allow_test_writes=False):
         self.root = root.resolve()
         self.test_runner = test_runner
         self.editable = self.root / editable_prefix
+        self.tests = self.root / test_prefix
+        self.allow_test_writes = allow_test_writes
         self.read = set()
         self.edits = {}
+        self.checks = []
         self.verified = False
 
     def path(self, name):
@@ -118,8 +128,8 @@ class Workspace:
 
     def edit_file(self, path, old, new):
         file = self.path(path)
-        if not file.is_relative_to(self.editable) or file.suffix != ".py":
-            raise ValueError("Only Python source files under src can be edited in this pilot.")
+        if not file.is_relative_to(self.editable) or file.is_relative_to(self.tests) or file.suffix != ".py":
+            raise ValueError("Only Python source files outside the test directory can be edited.")
         if file not in self.read:
             raise ValueError("Read the current file before editing it.")
         contents = self.text(file)
@@ -134,12 +144,24 @@ class Workspace:
         self.read.discard(file)
         return {"edited": self.relative(file)}
 
+    def write_test(self, name, content):
+        if not self.allow_test_writes:
+            raise ValueError("Unknown tool or invalid argument schema.")
+        if not re.fullmatch(r"[a-z0-9_]{1,40}", name):
+            raise ValueError("Use 1–40 lowercase letters, digits or underscores for the name.")
+        if not content.strip() or "\0" in content or len(content.encode("utf-8")) > CHECK_BYTES:
+            raise ValueError("Supply non-empty UTF-8 test source below 32 KiB.")
+        file = self.tests / f"test_koda_check_{name}.py"
+        file.write_text(content, encoding="utf-8", newline="\n")
+        if self.relative(file) not in self.checks:
+            self.checks.append(self.relative(file))
+        return {"written": self.relative(file)}
+
     def run_tests(self, selector):
         path, _, node = selector.partition("::")
         selected = self.path(path)
-        tests = self.root / "tests"
-        if not selected.is_relative_to(tests) or (node and not selected.is_file()):
-            raise ValueError("Select tests or a pytest node ID under tests/.")
+        if not selected.is_relative_to(self.tests) or (node and not selected.is_file()):
+            raise ValueError(f"Select a pytest path under {self.relative(self.tests)}/.")
         safe_selector = self.relative(selected) + (f"::{node}" if node else "")
         result = self.test_runner(self.root, [safe_selector])
         self.verified = result["exit_code"] == 0

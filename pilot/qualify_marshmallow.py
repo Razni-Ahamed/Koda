@@ -127,22 +127,22 @@ def run_pytest(snapshot, report_dir, label, selectors, *, passes=None, failure=N
     return stats
 
 
-def load_case(owner):
-    dataset = owner / "dev.parquet"
+def load_case(owner, *, dataset=None, instance=INSTANCE, base=BASE, repo="marshmallow-code/marshmallow"):
+    dataset = dataset or owner / "dev.parquet"
     if sha256(dataset.read_bytes()) != DATA_SHA256:
         raise ValueError("The dataset differs from the qualified input.")
-    rows = parquet.read_table(dataset, filters=[("instance_id", "=", INSTANCE)]).to_pylist()
+    rows = parquet.read_table(dataset, filters=[("instance_id", "=", instance)]).to_pylist()
     row, = rows
-    if row["base_commit"] != BASE or row["repo"] != "marshmallow-code/marshmallow":
+    if row["base_commit"] != base or row["repo"] != repo:
         raise ValueError("The benchmark row points to a different base.")
     return row
 
 
-def base_archive(owner):
+def base_archive(owner, base=BASE, tree=TREE):
     source = ["git", "-C", str(owner / "source")]
-    if subprocess.check_output([*source, "rev-parse", f"{BASE}^{{tree}}"]).decode().strip() != TREE:
+    if subprocess.check_output([*source, "rev-parse", f"{base}^{{tree}}"]).decode().strip() != tree:
         raise ValueError("The Git tree does not match the qualified base.")
-    return subprocess.check_output([*source, "archive", "--format=tar", BASE])
+    return subprocess.check_output([*source, "archive", "--format=tar", base])
 
 
 def extract_archive(archive, snapshot):

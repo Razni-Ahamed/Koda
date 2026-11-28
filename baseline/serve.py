@@ -44,9 +44,13 @@ if __name__ == "__main__":
     env = os.environ.copy()
     env["PATH"] = str(BACKENDS / "vendor/win-llama-cuda12-vendor-v2") + os.pathsep + env["PATH"]
     cmd = [str(EXE), "-m", str(GGUF), "--alias", MODEL, "--host", "127.0.0.1",
-           "--port", "18384", "-c", "16384", "--parallel", "1", "--gpu-layers", "all",
+           "--port", "18384", "-c", os.environ.get("KODA_CTX", "16384"), "--parallel", "1", "--gpu-layers", "all",
            "--no-mmproj", "--jinja", "--metrics", "--no-webui", "--spec-type", "none",
-           "--reasoning-format", "deepseek", "--cache-ram", "0"]
+           "--reasoning-format", "deepseek", "--cache-ram", "0",
+           # The default mmap keeps a full RAM copy of the weights after GPU offload.
+           "--load-mode", "none"]
+    if os.environ.get("KODA_LORA"):
+        cmd += ["--lora", os.environ["KODA_LORA"]]
     with (RUN / "server.log").open("a", encoding="utf-8") as log:
         log.write(f"\nStarting local {MODEL} server\n")
         log.flush()

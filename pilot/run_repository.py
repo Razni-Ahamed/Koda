@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from copy import deepcopy
 import difflib
 import hashlib
 import json
@@ -13,7 +14,8 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 
-from repo_workspace import TOOLS, Workspace
+from repo_workspace import TOOLS, WRITE_TEST, Workspace
+from repository_cases import CASES, MARSHMALLOW, PVLIB, SQLFLUFF
 
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +27,9 @@ from serve import GGUF_SHA, MODEL, TEMPLATE_SHA, verify_model
 
 
 BUDGET = {"completion_tokens": 3072, "wall_seconds": 180, "turns": 24, "tool_calls": 32}
+DEFAULT_BUDGET = dict(BUDGET)
+# No token cap: generation is bounded only by the server's context window.
+MAX_BUDGET = {"completion_tokens": 10**9, "wall_seconds": 1800, "turns": 100, "tool_calls": 150}
 SYSTEM = (
     "You are maintaining a Python repository. Use the tools to locate the relevant code, "
     "make the smallest correct source change and run relevant visible tests after editing. "
@@ -33,22 +38,26 @@ SYSTEM = (
     "when possible. Finish with STATUS: VERIFIED only after a successful visible test on "
     "your latest edit, otherwise STATUS: UNRESOLVED. Summarize the change and tests run."
 )
-REPRODUCER_PATH = "tests/test_koda_issue_reproduction.py"
-REPRODUCER_SOURCE = """from marshmallow import Schema, fields
-
-
-def test_datetime_as_list_inner_field():
-    class ExampleSchema(Schema):
-        times = fields.List(fields.DateTime())
-
-    ExampleSchema()
-"""
+EDIT_TEST = (
+    " Run the visible reproduction first when one is supplied. Once you have seen a failing check "
+    "and the responsible code, make a small testable edit before searching more widely. "
+    "Rerun the reproduction and a nearby regression check. Use any failure to revise your edit. "
+    "In your final response, name exactly what you tested and identify any remaining uncertainty."
+)
+SELF_TEST = (
+    " The supplied example is only one instance of the reported problem. Before you finish with "
+    "STATUS: VERIFIED, use write_test to add tests for the variations the issue implies, such as other "
+    "inputs, repeated or boundary cases, and related options or settings, run them with run_tests, and "
+    "revise your edit until they pass. Your test files are not part of the submitted change."
+)
 
 
 class TestRunner:
-    def __init__(self, python_root, packages):
+    def __init__(self, python_root, packages, pythonpath="/work/src", plugins=()):
         self.python_root = python_root
         self.packages = packages
+        self.pythonpath = pythonpath
+        self.plugins = list(plugins)
         self.cmd = ["wsl", "-d", "Ubuntu", "--exec", "/usr/bin/python3", "-I",
                     linux_path(HERE / "repo_test_worker.py")]
 
@@ -57,6 +66,7 @@ class TestRunner:
             return {"exit_code": 124, "timed_out": True, "output": "Time budget exhausted."}
         payload = {
             "python_root": self.python_root, "packages": self.packages,
+            "pythonpath": self.pythonpath, "plugins": self.plugins,
             "snapshot": linux_path(snapshot.resolve()), "selectors": selectors,
             "seconds": seconds, "grade": grade,
         }
@@ -123,11 +133,89 @@ def contracts(runner):
         result = ws.dispatch("run_tests", {"selector": "tests/test_calc.py::test_output"})
         check(result["exit_code"] == 1 and result["output_truncated"], result)
         check(ws.dispatch("run_tests", selector)["exit_code"] == 0, "Recovery after timeout and long output")
+        nested = root / "src/tests"
+        nested.mkdir()
+        (nested / "test_api.py").write_text("CHECK = 1\n", encoding="utf-8")
+        package = Workspace(root, runner.run, "src", "src/tests")
+        path = "src/tests/test_api.py"
+        check("text" in package.dispatch("read_file", {"path": path, "start_line": 1}), "Nested test read")
+        check("error" in package.dispatch("edit_file", {"path": path, "old": "1", "new": "2"}),
+              "Accepted an edit to tests inside a source package")
+        own = {"name": "repair", "content": "from nested.calc import VALUE\n\ndef test_value():\n    assert VALUE == 2\n"}
+        check("error" in ws.dispatch("write_test", own), "Accepted a test write without opt-in")
+        writer = Workspace(root, runner.run, allow_test_writes=True)
+        check("error" in writer.dispatch("write_test", dict(own, name="../escape")), "Accepted an unsafe test name")
+        check(writer.dispatch("write_test", own) == {"written": "tests/test_koda_check_repair.py"}, "Own test write")
+        result = writer.dispatch("run_tests", {"selector": "tests/test_koda_check_repair.py"})
+        check(result["exit_code"] == 0 and writer.verified, result)
+        check(not writer.edits and writer.checks == ["tests/test_koda_check_repair.py"],
+              "Own tests must stay out of the graded patch")
+    guard = LoopGuard()
+    search = ("search_text", '{"path": ".", "query": "x"}')
+    read = lambda line: ("read_file", json.dumps({"path": "a.py", "start_line": line}))  # noqa: E731
+    stuck = "x" * 100
+    check(not guard.observe("look", [search, read(1), read(65), ("run_tests", "{}")]), "Flagged fresh work")
+    check(not guard.observe(stuck, [("run_tests", "{}")]), "Flagged a repeated test run")
+    check(not guard.observe("look", []) and not guard.observe("look", []), "Flagged a short repeated note")
+    check(not guard.observe(stuck, []), "Flagged reasoning that changed")
+    check(guard.observe(stuck, []) == ["you repeated your previous reasoning word for word"], "Missed reasoning")
+    check(guard.observe("a", [search]) == ["you repeated an identical search_text call"], "Missed a repeat call")
+    check(len(guard.observe("b", [read(66)])) == 1, "Missed line-by-line reading")
+    check(not guard.observe("c", [("edit_file", "{}"), search, read(1)]) and guard.flagged == 3, "Edit must reset")
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
-def run_agent(workspace, issue, context, thinking):
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": issue}]
+LOOP_WARNING = (
+    "Controller loop warning: {reasons}. Repeating this gives you no new information. Use the evidence you "
+    "already have: make a small edit and test it, or finish now with STATUS: UNRESOLVED and say what is missing."
+)
+
+
+class LoopGuard:
+    """Flags turns that repeat earlier work: identical non-test calls since the last edit,
+    word-for-word repeated reasoning, or reading a file a few lines at a time."""
+
+    def __init__(self, stop_after=3):
+        self.stop_after = stop_after  # flagged turns allowed after the warning before stopping
+        self.seen = set()
+        self.last_start = {}
+        self.last_reasoning = ""
+        self.flagged = 0
+
+    def observe(self, reasoning, calls):
+        reasons = set()
+        # shortcut: length cut-off separates "Let's keep reading." while paging from stuck thinking;
+        # revisit if a real loop repeats a short note.
+        if len(reasoning) >= 100 and reasoning == self.last_reasoning:
+            reasons.add("you repeated your previous reasoning word for word")
+        self.last_reasoning = reasoning
+        for name, arguments in calls:
+            if name == "edit_file":
+                self.seen.clear()
+                self.last_start.clear()
+                continue
+            if name in ("run_tests", "write_test"):
+                continue
+            try:
+                args = json.loads(arguments)
+            except (TypeError, ValueError):
+                args = arguments
+            key = (name, json.dumps(args, sort_keys=True))
+            if key in self.seen:
+                reasons.add(f"you repeated an identical {name} call")
+            self.seen.add(key)
+            if name == "read_file" and isinstance(args, dict):
+                start, previous = args.get("start_line"), self.last_start.get(args.get("path"))
+                if isinstance(start, int) and isinstance(previous, int) and 0 < start - previous <= 3:
+                    reasons.add("you are stepping through a file a line at a time; read_file returns up to "
+                                "64 lines and next_line null means the end of the file")
+                self.last_start[args.get("path")] = start
+        self.flagged += bool(reasons)
+        return sorted(reasons)
+
+
+def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, guard=None):
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": issue}]
     mode = {"enable_thinking": thinking != "off", "reasoning_effort": thinking}
     start = time.monotonic()
     deadline = start + BUDGET["wall_seconds"]
@@ -141,7 +229,7 @@ def run_agent(workspace, issue, context, thinking):
         if remaining < 1 or tokens >= BUDGET["completion_tokens"]:
             finish = "budget_exhausted"
             break
-        body = {"model": MODEL, "messages": messages, "tools": TOOLS,
+        body = {"model": MODEL, "messages": messages, "tools": tools,
                 "temperature": 0, "seed": 42, "cache_prompt": turn > 0,
                 "chat_template_kwargs": mode}
         record = {"turn": turn + 1, "calls": []}
@@ -188,6 +276,16 @@ def run_agent(workspace, issue, context, thinking):
             messages.append({"role": "tool", "tool_call_id": call["id"],
                              "content": json.dumps(outcome, ensure_ascii=False)})
             print(f"Turn {turn + 1}: {fn['name']}", flush=True)
+        if guard is not None:
+            reasons = guard.observe(message.get("reasoning_content") or "",
+                                    [(c["name"], c["arguments"]) for c in record["calls"]])
+            if reasons:
+                record["loop_flags"] = reasons
+                if guard.flagged > 1 + guard.stop_after:
+                    finish = "loop_stop"
+                    break
+                if guard.flagged == 1:
+                    messages.append({"role": "user", "content": LOOP_WARNING.format(reasons="; ".join(reasons))})
     return final, finish, tokens, time.monotonic() - start, trace
 
 
@@ -196,12 +294,12 @@ def save_json(directory, name, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def install_reproducer(snapshot):
-    with (snapshot / REPRODUCER_PATH).open("x", encoding="utf-8", newline="\n") as file:
-        file.write(REPRODUCER_SOURCE)
+def install_reproducer(snapshot, case=MARSHMALLOW):
+    with (snapshot / case.repro_path).open("x", encoding="utf-8", newline="\n") as file:
+        file.write(case.reproducer)
 
 
-def grade_changes(snapshot, archive, edits, protected, runner):
+def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
     from qualify_marshmallow import apply_patch, extract_archive
 
     extract_archive(archive, snapshot)
@@ -215,30 +313,50 @@ def grade_changes(snapshot, archive, edits, protected, runner):
                                                fromfile=f"a/{file}", tofile=f"b/{file}"))
             path.write_text(updated, encoding="utf-8", newline="\n")
     apply_patch(snapshot, protected)
-    grade = runner.run(snapshot, ["tests"], seconds=35, grade=True)
+    grade = runner.run(snapshot, [suite], seconds=35, grade=True)
     return grade, "".join(changes)
 
 
-def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="off"):
-    from qualify_marshmallow import BASE, INSTANCE, TREE, base_archive, extract_archive, load_case
+def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visible_reproducer=False, thinking="off",
+          workflow="baseline", loop_guard=False):
+    from qualify_marshmallow import base_archive, extract_archive, load_case
 
     props = request("/props", timeout=10)
     slots = request("/slots", timeout=10)
+    adapters = request("/lora-adapters", timeout=10)
     verify_model(props)
-    check(len(slots) == 1 and slots[0]["n_ctx"] == 16384 and not slots[0]["is_processing"],
-          "Expected one idle 16K slot")
-    row = load_case(owner)
+    check(len(slots) == 1 and slots[0]["n_ctx"] >= 16384 and not slots[0]["is_processing"],
+          "Expected one idle slot with at least 16K context")
+    row = load_case(owner, dataset=dataset, instance=case.instance, base=case.base, repo=case.repo)
     issue = row["problem_statement"].replace("\r\n", "\n").split("\nTraceback:", 1)[0].strip()
+    if case == PVLIB:
+        issue = issue.split("\nError:", 1)[0].strip()
+    if case == SQLFLUFF:
+        issue = issue.split("\nTraceback (most recent call last):", 1)[0].rstrip() + "\n```\nDialect: ANSI."
     if file_hints:
         issue += "\n\nRelevant file paths for this development diagnostic: " + ", ".join(file_hints)
-    archive = base_archive(owner)
+    archive = base_archive(owner, case.base, case.tree)
     logs = owner / "runs"
     logs.mkdir(exist_ok=True)
     prefix = f"{MODEL}-"
+    system = SYSTEM
+    if workflow == "edit-test":
+        prefix = "edit-test-" + prefix
+        system += EDIT_TEST
+    if workflow == "self-test":
+        prefix = "self-test-" + prefix
+        system += SELF_TEST
+    guard = LoopGuard() if loop_guard else None
+    if guard:
+        prefix = "guard-" + prefix
+    if any(adapter["scale"] for adapter in adapters):
+        prefix = "lora-" + prefix
     if file_hints:
         prefix = "hinted-" + prefix
     if visible_reproducer:
         prefix = "reproducer-" + prefix
+    if BUDGET != DEFAULT_BUDGET:
+        prefix = f"max-budget-{slots[0]['n_ctx'] // 1024}k-" + prefix
     if thinking != "off":
         prefix = f"{thinking}-{prefix}"
     report_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
@@ -249,43 +367,53 @@ def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="o
         visible = roots / "visible"
         extract_archive(archive, visible)
         check(not (visible / ".git").exists(), "Workspace contains Git metadata")
-        preflight = runner.run(visible, ["tests"], grade=True)
+        preflight = runner.run(visible, [case.suite], grade=True)
         save_json(report_dir, "visible-preflight", preflight)
-        expected_base = {"passed": 911, "failed": 0, "errors": 0, "skipped": 0}
+        expected_base = {"passed": case.visible_count, "failed": 0, "errors": 0, "skipped": case.skipped}
         check(preflight["exit_code"] == 0 and preflight["counts"] == expected_base, preflight)
         if visible_reproducer:
-            install_reproducer(visible)
-            initial = runner.run(visible, [REPRODUCER_PATH], grade=True)
+            install_reproducer(visible, case)
+            initial = runner.run(visible, [case.repro_path], grade=True)
             save_json(report_dir, "reproducer-preflight", initial)
-            check(initial["exit_code"] == 1 and "AttributeError" in initial["output"]
+            check(initial["exit_code"] == 1 and case.error in initial["output"]
                   and initial["counts"] == {"passed": 0, "failed": 1, "errors": 0, "skipped": 0}, initial)
-            reproducer = {"path": REPRODUCER_PATH,
-                          "sha256": hashlib.sha256(REPRODUCER_SOURCE.encode()).hexdigest()}
+            reproducer = {"path": case.repro_path,
+                          "sha256": hashlib.sha256(case.reproducer.encode()).hexdigest()}
+            detail = "AttributeError during schema construction" if case == MARSHMALLOW else case.error
             issue += (
-                f"\n\nA visible check for the minimal example is available at `{REPRODUCER_PATH}`. "
-                "Its initial result was a failure with AttributeError during schema construction. "
+                f"\n\nA visible check for the minimal example is available at `{case.repro_path}`. "
+                f"Its initial result was a failure with {detail}. "
                 "You can use run_tests with that selector to check your repair."
             )
-        save_json(report_dir, "prompt", {"system": SYSTEM, "user": issue, "tools": TOOLS})
+        tools = deepcopy(TOOLS)
+        if case != MARSHMALLOW:
+            properties = tools[-1]["function"]["parameters"]["properties"]
+            properties["selector"]["description"] = f"Relative path under {case.tests}/ with optional pytest node ID"
+        if workflow == "self-test":
+            tools.append(deepcopy(WRITE_TEST))
+        save_json(report_dir, "prompt", {"system": system, "user": issue, "tools": tools})
         deadline = time.monotonic() + BUDGET["wall_seconds"]
 
         def visible_tests(snapshot, selectors):
             return runner.run(snapshot, selectors, seconds=min(18, math.floor(deadline - time.monotonic() - 5)))
 
-        workspace = Workspace(visible, visible_tests)
-        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking)
+        workspace = Workspace(visible, visible_tests, case.editable, case.tests, workflow == "self-test")
+        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system,
+                                                          guard)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
-                                     row["test_patch"].encode("utf-8"), runner)
+                                     row["test_patch"].encode("utf-8"), runner, case.suite)
     counts = grade.get("counts")
-    protected_passed = grade["exit_code"] == 0 and counts == dict(expected_base, passed=912)
+    protected_passed = grade["exit_code"] == 0 and counts == dict(expected_base, passed=case.protected_count)
     claimed = "STATUS: VERIFIED" in final.upper()
     tool_counts = dict(Counter(call["name"] for turn in trace for call in turn["calls"]))
     summary = {
-        "instance": INSTANCE, "base": BASE, "tree": TREE, "model": MODEL, "gguf_sha256": GGUF_SHA,
+        "instance": case.instance, "base": case.base, "tree": case.tree, "model": MODEL, "gguf_sha256": GGUF_SHA,
+        "lora_adapters": adapters,
         "template_sha256": TEMPLATE_SHA, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
-        "visible_reproducer": reproducer,
+        "visible_reproducer": reproducer, "workflow": workflow,
+        "loop_guard": None if guard is None else {"flagged_turns": [t["turn"] for t in trace if "loop_flags" in t]},
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
         "reasoning_turns": sum(bool(turn.get("message", {}).get("reasoning_content")) for turn in trace),
@@ -293,7 +421,7 @@ def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="o
         "protected_passed": protected_passed,
         "solved": bool(patch) and protected_passed and finish == "terminal" and elapsed <= BUDGET["wall_seconds"],
         "unsupported_completion": claimed and (not workspace.verified or not protected_passed),
-        "changed_paths": sorted(workspace.edits), "visible_preflight": preflight,
+        "changed_paths": sorted(workspace.edits), "self_checks": workspace.checks, "visible_preflight": preflight,
         "protected_grade": grade, "final": final,
     }
     save_json(report_dir, "summary", summary)
@@ -309,15 +437,31 @@ if __name__ == "__main__":
     parser.add_argument("--python-root", required=True, help="WSL path to a dedicated Python 3.12 distribution")
     parser.add_argument("--packages", required=True, help="WSL path to the locked pytest packages")
     parser.add_argument("--contracts", action="store_true")
+    parser.add_argument("--case", choices=CASES, default="marshmallow-1359")
+    parser.add_argument("--dataset", type=Path, help="Reuse a pinned SWE-bench Lite dev parquet")
+    parser.add_argument("--qualify", action="store_true", help="Check the case on original, reference and wrong repairs")
     parser.add_argument("--file-hint", action="append", default=[], help="Add a path for a development diagnostic")
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
+    parser.add_argument("--workflow", choices=("baseline", "edit-test", "self-test"), default="baseline")
+    parser.add_argument("--loop-guard", action="store_true",
+                        help="Warn once on repeated work, then stop after three more flagged turns")
+    parser.add_argument("--max-budget", action="store_true",
+                        help="Remove the token cap (context-bound only), allow 100 turns, 150 calls, 30 minutes")
     args = parser.parse_args()
-    runner = TestRunner(args.python_root, args.packages)
+    if args.max_budget:
+        BUDGET.update(MAX_BUDGET)
+    case = CASES[args.case]
+    runner = TestRunner(args.python_root, args.packages, "/work/src" if args.contracts else case.pythonpath,
+                        () if args.contracts else case.plugins)
     if args.contracts:
         contracts(runner)
+    elif args.qualify and args.owner_dir is not None:
+        from qualify_cases import qualify
+        qualify(args.owner_dir.resolve(strict=True), args.dataset, case, runner)
     elif args.owner_dir is not None:
-        pilot(args.owner_dir.resolve(strict=True), runner, file_hints=args.file_hint,
-              visible_reproducer=args.visible_reproducer, thinking=args.thinking)
+        pilot(args.owner_dir.resolve(strict=True), runner, case=case, dataset=args.dataset, file_hints=args.file_hint,
+              visible_reproducer=args.visible_reproducer, thinking=args.thinking, workflow=args.workflow,
+              loop_guard=args.loop_guard)
     else:
         parser.error("Supply owner_dir or --contracts.")

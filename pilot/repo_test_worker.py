@@ -40,7 +40,8 @@ def run(job):
             "--ro-bind", job["packages"], "/opt/koda-packages",
             "--ro-bind", job["snapshot"], "/work", "--chdir", "/work",
             "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp",
-            "--setenv", "PYTHONPATH", "/work/src", "--setenv", "PYTHONUTF8", "1",
+            "--setenv", "PYTHONPATH", job.get("pythonpath", "/work/src"), "--setenv", "PYTHONUTF8", "1",
+            "--setenv", "OPENBLAS_NUM_THREADS", "1", "--setenv", "OMP_NUM_THREADS", "1",
             "--setenv", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1",
         ]
         if job["grade"]:
@@ -49,6 +50,8 @@ def run(job):
             "--", "/usr/bin/prlimit", "--as=805306368", "--cpu=20", f"--fsize={FILE_LIMIT}",
             "--nofile=64", "--", "/opt/koda-python/bin/python3.12", "-P", "-B",
             "-c", PYTEST_DRIVER, "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--tb=short",
+            # Autoload is off, so plugins a fixture needs (e.g. pytest_mock) are named per case.
+            *[arg for plugin in job.get("plugins", ()) for arg in ("-p", plugin)],
         ])
         if job["grade"]:
             cmd.append("--junitxml=/results/tests.xml")
