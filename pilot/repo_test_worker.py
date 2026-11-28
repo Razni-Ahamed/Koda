@@ -1,0 +1,79 @@
+"""WSL-side broker for bounded pytest runs in a disposable Bubblewrap namespace."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+
+OUTPUT_LIMIT = 2800
+FILE_LIMIT = 1024 * 1024
+PYTEST_DRIVER = """import site, sys
+site.addsitedir('/opt/koda-packages')
+import pytest
+sys.exit(pytest.main(sys.argv[1:]))
+"""
+
+
+def suite_counts(xml):
+    if xml.is_symlink() or not xml.is_file() or xml.stat().st_size > FILE_LIMIT:
+        return None
+    tree = ET.parse(xml)
+    cases = tree.findall(".//testcase")
+    counts = {key: sum(case.find(tag) is not None for case in cases)
+              for key, tag in (("failed", "failure"), ("errors", "error"), ("skipped", "skipped"))}
+    counts["passed"] = len(cases) - sum(counts.values())
+    return counts
+
+
+def run(job):
+    with tempfile.TemporaryDirectory(prefix="koda-pytest-") as folder, tempfile.TemporaryFile() as output:
+        cmd = [
+            "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
+            "--ro-bind", job["python_root"], "/opt/koda-python",
+            "--ro-bind", job["packages"], "/opt/koda-packages",
+            "--ro-bind", job["snapshot"], "/work", "--chdir", "/work",
+            "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp",
+            "--setenv", "PYTHONPATH", "/work/src", "--setenv", "PYTHONUTF8", "1",
+            "--setenv", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1",
+        ]
+        if job["grade"]:
+            cmd.extend(["--bind", folder, "/results"])
+        cmd.extend([
+            "--", "/usr/bin/prlimit", "--as=805306368", "--cpu=20", f"--fsize={FILE_LIMIT}",
+            "--nofile=64", "--", "/opt/koda-python/bin/python3.12", "-P", "-B",
+            "-c", PYTEST_DRIVER, "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--tb=short",
+        ])
+        if job["grade"]:
+            cmd.append("--junitxml=/results/tests.xml")
+        cmd.extend(["--", *job["selectors"]])
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                  timeout=job["seconds"])
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        size = output.seek(0, os.SEEK_END)
+        output.seek(max(0, size - OUTPUT_LIMIT))
+        result = {
+            "exit_code": code, "timed_out": code == 124,
+            "output": output.read().decode("utf-8", errors="replace"),
+            "output_truncated": size > OUTPUT_LIMIT, "seconds": round(time.monotonic() - started, 3),
+        }
+        if job["grade"]:
+            try:
+                result["counts"] = suite_counts(Path(folder) / "tests.xml")
+            except ET.ParseError:
+                result["counts"] = None
+        return result
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(json.load(sys.stdin))))
