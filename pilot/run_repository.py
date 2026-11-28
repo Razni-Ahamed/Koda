@@ -322,6 +322,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
 
     props = request("/props", timeout=10)
     slots = request("/slots", timeout=10)
+    adapters = request("/lora-adapters", timeout=10)
     verify_model(props)
     check(len(slots) == 1 and slots[0]["n_ctx"] >= 16384 and not slots[0]["is_processing"],
           "Expected one idle slot with at least 16K context")
@@ -347,6 +348,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     guard = LoopGuard() if loop_guard else None
     if guard:
         prefix = "guard-" + prefix
+    if any(adapter["scale"] for adapter in adapters):
+        prefix = "lora-" + prefix
     if file_hints:
         prefix = "hinted-" + prefix
     if visible_reproducer:
@@ -405,6 +408,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     tool_counts = dict(Counter(call["name"] for turn in trace for call in turn["calls"]))
     summary = {
         "instance": case.instance, "base": case.base, "tree": case.tree, "model": MODEL, "gguf_sha256": GGUF_SHA,
+        "lora_adapters": adapters,
         "template_sha256": TEMPLATE_SHA, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
         "visible_reproducer": reproducer, "workflow": workflow,

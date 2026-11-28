@@ -106,6 +106,30 @@ Live runs repeat the four looping configurations with the guard, at 96K context 
 
 Across all configurations the remaining failures are reasoning and implementation errors given the right evidence: a misread requirement (Marshmallow), a repair fitted to the single example (SQLFluff), and self-tests adjusted to match the code. The harness changes so far fixed the budget and loop problems but not these.
 
+## Public pi adapter
+
+The publisher's [pi LoRA](https://huggingface.co/harness-hub/Qwen3.8-27B-pi-adapted-GGUF/tree/19980ce556b41c7b73818083c9adf4b3fa0c72e5), `Qwen3.8-27B-pi-lora-F16.gguf`, 318,802,304 bytes, SHA-256 `a64f91844f19e67da500d8628bdf9383aa334e61b7ab687805802e7d272d7b67`, matched on download. It was trained on the standard base, so both arms use the standard Q4 (`KODA_MODEL=standard-q4`), not the uncensored derivative. The launcher attaches it with `KODA_LORA=<path>`, and the runner records `/lora-adapters` and prefixes adapter runs with `lora-`. The publisher recommends a Q8 base and notes that Q4_K_M drifts further from the trained behavior. Q8 (28.6 GB) does not fit in 24 GB VRAM.
+
+**The adapter is active.** On one server, a fixed prompt at temperature 0 gave identical output twice with per-request scale 0, and different wording and token log-probabilities at scale 1. With the adapter, VRAM was 23.6 GB at 96K context. A filled 66K-token prompt stayed on the GPU at 1,210 prefill and 25.4 decode tokens/s.
+
+Both arms ran on separate server sessions so no prompt cache crossed arms. Thinking off as in the adapter's training, visible reproducer, original prompt, `--max-budget`, `--loop-guard`, 96K context.
+
+| Fixture | Arm | Finish | Tokens | Agent seconds | Turns | Edits | Protected grade | Claimed verified |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| Marshmallow 1359 | Base | Loop stop | 2,184 | 84 | 44 | 0 | 911 pass, 1 fail | No |
+| Marshmallow 1359 | pi adapter | Finished | 2,024 | 77 | 14 | 3 | 911 pass, 1 fail | Yes, unsupported |
+| pvlib 1606 | Base | Finished | 2,550 | 113 | 45 | 1 | 11 pass (solved) | Yes, supported |
+| pvlib 1606 | pi adapter | Finished | 4,032 | 143 | 8 | 1 | 11 pass (solved) | Yes, supported |
+| SQLFluff 1517 | Base | Turn limit | 4,697 | 191 | 100 | 0 | 56 pass, 3 fail | No |
+| SQLFluff 1517 | pi adapter | Turn limit | 5,875 | 257 | 100 | 0 | 56 pass, 3 fail | No |
+
+- **Same solves: 1/3 in each arm.** On these fixtures the adapter does not change the outcome.
+- **The adapter commits to an edit sooner** (8 and 14 turns versus 44–45), as its card describes. That did not save time or tokens, and on Marshmallow it produced an unsupported completion where the base stopped without a claim.
+- **The base standard Q4 solved pvlib with thinking off** after the loop warning at turn 31. The uncensored Q4 in the same configuration did not. With one run per cell and the run-to-run variation seen earlier, this difference is not evidence about the models.
+- Neither arm edited SQLFluff with thinking off.
+
+Three fixtures cannot resolve differences of this size. Expanding the development set comes before any further comparison of weights.
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.

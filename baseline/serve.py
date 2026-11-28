@@ -49,6 +49,8 @@ if __name__ == "__main__":
            "--reasoning-format", "deepseek", "--cache-ram", "0",
            # The default mmap keeps a full RAM copy of the weights after GPU offload.
            "--load-mode", "none"]
+    if os.environ.get("KODA_LORA"):
+        cmd += ["--lora", os.environ["KODA_LORA"]]
     with (RUN / "server.log").open("a", encoding="utf-8") as log:
         log.write(f"\nStarting local {MODEL} server\n")
         log.flush()
