@@ -53,10 +53,11 @@ SELF_TEST = (
 
 
 class TestRunner:
-    def __init__(self, python_root, packages, pythonpath="/work/src"):
+    def __init__(self, python_root, packages, pythonpath="/work/src", plugins=()):
         self.python_root = python_root
         self.packages = packages
         self.pythonpath = pythonpath
+        self.plugins = list(plugins)
         self.cmd = ["wsl", "-d", "Ubuntu", "--exec", "/usr/bin/python3", "-I",
                     linux_path(HERE / "repo_test_worker.py")]
 
@@ -65,7 +66,7 @@ class TestRunner:
             return {"exit_code": 124, "timed_out": True, "output": "Time budget exhausted."}
         payload = {
             "python_root": self.python_root, "packages": self.packages,
-            "pythonpath": self.pythonpath,
+            "pythonpath": self.pythonpath, "plugins": self.plugins,
             "snapshot": linux_path(snapshot.resolve()), "selectors": selectors,
             "seconds": seconds, "grade": grade,
         }
@@ -368,7 +369,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         check(not (visible / ".git").exists(), "Workspace contains Git metadata")
         preflight = runner.run(visible, [case.suite], grade=True)
         save_json(report_dir, "visible-preflight", preflight)
-        expected_base = {"passed": case.visible_count, "failed": 0, "errors": 0, "skipped": 0}
+        expected_base = {"passed": case.visible_count, "failed": 0, "errors": 0, "skipped": case.skipped}
         check(preflight["exit_code"] == 0 and preflight["counts"] == expected_base, preflight)
         if visible_reproducer:
             install_reproducer(visible, case)
@@ -451,7 +452,8 @@ if __name__ == "__main__":
     if args.max_budget:
         BUDGET.update(MAX_BUDGET)
     case = CASES[args.case]
-    runner = TestRunner(args.python_root, args.packages, "/work/src" if args.contracts else case.pythonpath)
+    runner = TestRunner(args.python_root, args.packages, "/work/src" if args.contracts else case.pythonpath,
+                        () if args.contracts else case.plugins)
     if args.contracts:
         contracts(runner)
     elif args.qualify and args.owner_dir is not None:
