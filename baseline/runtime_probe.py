@@ -1,12 +1,11 @@
 """Measure filled contexts and record the effective chat template and runtime."""
-import hashlib
 import json
 import threading
 import subprocess
 import time
 from urllib.request import Request, urlopen
 
-from serve import RUN
+from serve import GGUF_SHA, RUN, TEMPLATE_SHA, verify_model
 
 
 def request(path, data=None, timeout=180):
@@ -34,12 +33,13 @@ def collect_gpu(stop, readings):
 
 if __name__ == "__main__":
     props = request("/props")
-    template = props.pop("chat_template")
-    props["template_sha256"] = hashlib.sha256(template.encode()).hexdigest()
-    props["gguf_sha256"] = "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520"
+    verify_model(props)
+    props.pop("chat_template")
+    props["template_sha256"] = TEMPLATE_SHA
+    props["gguf_sha256"] = GGUF_SHA
     props["slots"] = request("/slots")
-    if props["model_alias"] != "standard-q4" or props["total_slots"] != 1:
-        raise RuntimeError("Unexpected model or active slot configuration")
+    if props["total_slots"] != 1:
+        raise RuntimeError("Unexpected slot configuration")
     for mode in ["off", "medium"]:
         args = {"enable_thinking": mode != "off", "reasoning_effort": mode}
         result = request("/apply-template", {"messages": [{"role": "user", "content": "What is 8 plus 7?"}],

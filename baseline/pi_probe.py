@@ -8,9 +8,11 @@ import tempfile
 import threading
 
 from runtime_probe import dump, request
+from serve import MODEL, verify_model
 
 
 def main():
+    verify_model(request("/props"))
     marker = "calibration-record-73"
     package = Path(os.environ["APPDATA"]) / "npm/node_modules/@earendil-works/pi-coding-agent"
     record = {"client": json.loads((package / "package.json").read_text(encoding="utf-8"))["version"],
@@ -67,13 +69,13 @@ def main():
         env.update(PI_OFFLINE="1", PI_TELEMETRY="0", PI_CODING_AGENT_DIR=str(config))
         provider = {"baseUrl": f"http://127.0.0.1:{proxy.server_port}/v1", "api": "openai-completions",
                     "apiKey": "local", "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
-                    "models": [{"id": "standard-q4", "contextWindow": 16384, "maxTokens": 512}]}
+                    "models": [{"id": MODEL, "contextWindow": 16384, "maxTokens": 512}]}
         (config / "models.json").write_text(json.dumps({"providers": {"local-probe": provider}}), encoding="utf-8")
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
             result = subprocess.run(["node", str(package / "dist/bundle/cli.js"), "--provider", "local-probe",
-                "--model", "standard-q4", "--no-context-files", "--no-session", "--no-extensions", "--no-skills",
+                "--model", MODEL, "--no-context-files", "--no-session", "--no-extensions", "--no-skills",
                 "--no-prompt-templates", "--no-themes", "--tools", "read", "--system-prompt",
                 "Read the requested file, then answer with the exact contents.", "-p",
                 "Use read exactly once on the relative path probe.txt and return its content."], cwd=work, env=env,

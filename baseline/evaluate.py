@@ -53,6 +53,7 @@ def qualify():
                            "grader_digest": digest([task.hidden, task.regression]), "fault": task.injection}
         print(task.id, "qualified", flush=True)
     path = RUN / "fixtures.json"
+    RUN.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 

@@ -1,4 +1,4 @@
-"""Run a stock Q4 repository repair and grade its source changes in a fresh sandbox."""
+"""Run a Q4 repository repair and grade its source changes in a fresh sandbox."""
 
 import argparse
 from collections import Counter
@@ -21,11 +21,9 @@ ROOT = HERE.parent
 sys.path.insert(0, str(ROOT / "baseline"))
 from evaluate import linux_path
 from runtime_probe import request
+from serve import GGUF_SHA, MODEL, TEMPLATE_SHA, verify_model
 
 
-MODEL = "standard-q4"
-TEMPLATE_SHA = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
-GGUF_SHA = "e00082f779fa385cee8c68a3ec8833a75778cc87272240b942f74e0b8243e520"
 BUDGET = {"completion_tokens": 3072, "wall_seconds": 180, "turns": 24, "tool_calls": 32}
 SYSTEM = (
     "You are maintaining a Python repository. Use the tools to locate the relevant code, "
@@ -223,17 +221,12 @@ def grade_changes(snapshot, archive, edits, protected, runner):
 
 def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="off"):
     from qualify_marshmallow import BASE, INSTANCE, TREE, base_archive, extract_archive, load_case
-    from serve import GGUF
 
     props = request("/props", timeout=10)
     slots = request("/slots", timeout=10)
-    template = hashlib.sha256(props["chat_template"].encode()).hexdigest()
-    check(props["model_alias"] == MODEL and template == TEMPLATE_SHA, "Unexpected model or template")
+    verify_model(props)
     check(len(slots) == 1 and slots[0]["n_ctx"] == 16384 and not slots[0]["is_processing"],
           "Expected one idle 16K slot")
-    check(Path(props["model_path"]).resolve() == GGUF.resolve(), "Server is using a different GGUF")
-    with GGUF.open("rb") as model:
-        check(hashlib.file_digest(model, "sha256").hexdigest() == GGUF_SHA, "Unexpected GGUF checksum")
     row = load_case(owner)
     issue = row["problem_statement"].replace("\r\n", "\n").split("\nTraceback:", 1)[0].strip()
     if file_hints:
@@ -241,7 +234,9 @@ def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="o
     archive = base_archive(owner)
     logs = owner / "runs"
     logs.mkdir(exist_ok=True)
-    prefix = "hinted-q4-" if file_hints else "stock-q4-"
+    prefix = f"{MODEL}-"
+    if file_hints:
+        prefix = "hinted-" + prefix
     if visible_reproducer:
         prefix = "reproducer-" + prefix
     if thinking != "off":
@@ -288,7 +283,7 @@ def pilot(owner, runner, *, file_hints=(), visible_reproducer=False, thinking="o
     tool_counts = dict(Counter(call["name"] for turn in trace for call in turn["calls"]))
     summary = {
         "instance": INSTANCE, "base": BASE, "tree": TREE, "model": MODEL, "gguf_sha256": GGUF_SHA,
-        "template_sha256": template, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
+        "template_sha256": TEMPLATE_SHA, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
         "visible_reproducer": reproducer,
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,

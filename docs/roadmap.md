@@ -14,12 +14,12 @@ The first 12 development fixtures reached the scoring ceiling. A separate review
 
 1. The Marshmallow fixture qualified on CPU. The target rejected the original and a plausible wrong fix. The reference repair passed all 912 checks in the full suite with the target applied. [Results and reproduction](marshmallow-fixture.md)
 2. The repository runner now supports directory listing, bounded search, nested reads and edits, and isolated visible pytest. Its contract checks passed for path confinement, recovery, timeouts and output limits. [Runner and reproduction](repository-pilot.md)
-3. With thinking off, stock Q4 reached the turn limit on Marshmallow after reading the faulty code. Medium thinking produced a patch that passed the visible suite and failed the protected schema-format check. Qualify pvlib and SQLFluff and compare reasoning modes on those cases. [Marshmallow results](repository-pilot.md#reasoning-mode)
+3. On Marshmallow, both Q4 models made no edit with thinking off. With medium thinking they produced identical patches and failed the protected schema-format check. Qualify pvlib next, then SQLFluff, and compare reasoning modes with the uncensored Q4 on fresh cases. [Model comparison](repository-pilot.md#uncensored-q4-comparison)
 
 ## Decisions after validation
 
 - If supplying filenames closes the gap, focus on repository search and context selection.
-- If the model finds the right files and struggles to repair them, compare the public pi specialist adapter on the same Q4, runtime, tools and budget. The published behavioral results used BF16 and vLLM. Local Q4 effectiveness is unmeasured. [Specialist model card](https://huggingface.co/harness-hub/Qwen3.8-27B-pi-adapted-GGUF)
-- Consider custom QLoRA only for a persistent, independently gradable error with suitable training data. The standard BF16 source is approximately 55.6 GB. Evaluate a trained adapter against the strongest frozen baseline before spending disk space on a standalone export. [Standard checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B/tree/37561816e66b5b9153b1b64c10968c18c1e6f4a0)
+- If a model repeatedly finds the right files and struggles to repair them, use the public pi specialist as a separate comparison on its documented standard base. Its published behavioral results used BF16 and vLLM. Local Q4 effectiveness is unmeasured. [Specialist model card](https://huggingface.co/harness-hub/Qwen3.8-27B-pi-adapted-GGUF)
+- Consider custom QLoRA only for a persistent, independently gradable error with suitable training data. For Koda’s current target, verify the derivative’s trainable checkpoint, tokenizer and its relationship to the evaluated GGUF before acquiring weights. Compare any adapter to its own frozen base on the same tasks and budget. [Derivative checkpoint](https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored)
 
 The pvlib and SQLFluff fixtures still need qualification.

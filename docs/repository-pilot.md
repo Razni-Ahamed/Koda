@@ -1,6 +1,6 @@
 # Repository repair pilot
 
-The Marshmallow pilot gives stock Qwen3.8-27B Q4 the original repository snapshot, the issue description and its minimal reproducer. It removes the stack trace and follow-up diagnosis because they disclose source locations. The model sees no initial file list. [Qualified fixture](marshmallow-fixture.md)
+The Marshmallow pilot gives the selected Qwen3.8-27B Q4 the original repository snapshot and the issue description with its minimal example. It removes the stack trace and follow-up diagnosis because they disclose source locations. The model sees no initial file list. [Qualified fixture](marshmallow-fixture.md)
 
 ## Tool contract
 
@@ -27,7 +27,7 @@ $fixture = 'evaluation-owner/marshmallow-1359'
 & "$fixture/.venv/Scripts/python.exe" pilot/run_repository.py $fixture --python-root $pythonRoot --packages $packages
 ```
 
-The runner checks the model file hash and chat template before starting. The first run uses one 16,384-token context, thinking off, seed 42, temperature zero, at most 3,072 completion tokens, 24 turns, 32 tool calls and 180 seconds. Time and tokens spent on the candidate repair are recorded separately from grading. Reports, the candidate diff and the tool transcript go under the ignored owner-side `runs` directory.
+The launcher and runner default to `uncensored-q4`. For the historical stock experiments below, select `standard-q4` in both terminals as described in the [launch instructions](../README.md#run-the-baseline). The runner checks the active alias, file path, SHA-256 and chat template. Each run uses one 16,384-token context, seed 42, temperature zero, at most 3,072 completion tokens, 24 turns, 32 tool calls and 180 seconds. Thinking defaults to off. Reports record the model and reasoning mode, tool transcript, candidate diff, grading outcome and agent time under the owner-side `runs` directory.
 
 ## Marshmallow results on 26 November 2026
 
@@ -61,3 +61,16 @@ On 27 November 2026, the medium-thinking run used the same visible reproduction,
 The candidate stopped the crash by falling back to the default format when a container lacked schema options. The protected test failed because nested fields must inherit a format configured on their schema. A separate check confirmed that an explicit field format still worked on the original, reference repair and candidate. The visible and protected suites each contain 911 upstream tests and their own additional check. The protected failure invalidated the completion claim.
 
 Medium thinking improved the repair workflow on this development case. Both modes still scored zero solves. Use the same controlled comparison on the next qualified cases to see whether the workflow improvement leads to more correct patches.
+
+## Uncensored Q4 comparison
+
+On 27 November 2026, Koda switched to JonathanColetti’s Qwen3.8-27B-Uncensored noMTP Q4_K_M from the local LM Studio cache. The file is 16,547,400,160 bytes and its SHA-256 matches the publisher’s `dfd8fee6cd48899bb8dae0c2f59c36cac5e5ee718287d6fa1b5bcfc169c419eb`. It embeds the same 8,952-byte chat template as the standard model. Both ran text-only on llama.cpp build `b1-33aeb17` with speculative decoding off. [Pinned file metadata](https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/blob/45d0fc0ad6cfcf9eeee6008ddaea925536409b18/Qwen3.8-27B-Uncensored-noMTP-Q4_K_M.gguf)
+
+The installed pi client also completed a two-request exchange with the uncensored Q4. It called the file-read tool on a disposable fixture and returned the value the tool supplied. Both repository runs used `--visible-reproducer`. Each received the same prompt and tool schemas as the corresponding standard run, with the same limits and grader.
+
+| Thinking | Tool calls executed | Output tokens | Agent time | End state | Protected suite |
+| --- | ---: | ---: | ---: | --- | --- |
+| Off | 31 | 1,308 | 49.672 s | Next tool batch exceeded the 32-call limit | 911 passed, 1 failed |
+| Medium | 24 | 3,072 | 110.125 s | Completion-token limit | 911 passed, 1 failed |
+
+With thinking off, the model ran the visible reproducer and made no edit. With medium thinking, it produced the exact same source diff as standard Q4. Its edit passed the visible reproducer and the two test files it selected. Both patches stopped the reported crash and failed to inherit the schema’s configured date format. The uncensored medium run reached its token limit before a final response. This single issue measures repository repair. It provides no estimate of refusal frequency across coding tasks.
