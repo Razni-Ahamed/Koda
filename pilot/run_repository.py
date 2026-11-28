@@ -149,10 +149,71 @@ def contracts(runner):
         check(result["exit_code"] == 0 and writer.verified, result)
         check(not writer.edits and writer.checks == ["tests/test_koda_check_repair.py"],
               "Own tests must stay out of the graded patch")
+    guard = LoopGuard()
+    search = ("search_text", '{"path": ".", "query": "x"}')
+    read = lambda line: ("read_file", json.dumps({"path": "a.py", "start_line": line}))  # noqa: E731
+    stuck = "x" * 100
+    check(not guard.observe("look", [search, read(1), read(65), ("run_tests", "{}")]), "Flagged fresh work")
+    check(not guard.observe(stuck, [("run_tests", "{}")]), "Flagged a repeated test run")
+    check(not guard.observe("look", []) and not guard.observe("look", []), "Flagged a short repeated note")
+    check(not guard.observe(stuck, []), "Flagged reasoning that changed")
+    check(guard.observe(stuck, []) == ["you repeated your previous reasoning word for word"], "Missed reasoning")
+    check(guard.observe("a", [search]) == ["you repeated an identical search_text call"], "Missed a repeat call")
+    check(len(guard.observe("b", [read(66)])) == 1, "Missed line-by-line reading")
+    check(not guard.observe("c", [("edit_file", "{}"), search, read(1)]) and guard.flagged == 3, "Edit must reset")
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
-def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM):
+LOOP_WARNING = (
+    "Controller loop warning: {reasons}. Repeating this gives you no new information. Use the evidence you "
+    "already have: make a small edit and test it, or finish now with STATUS: UNRESOLVED and say what is missing."
+)
+
+
+class LoopGuard:
+    """Flags turns that repeat earlier work: identical non-test calls since the last edit,
+    word-for-word repeated reasoning, or reading a file a few lines at a time."""
+
+    def __init__(self, stop_after=3):
+        self.stop_after = stop_after  # flagged turns allowed after the warning before stopping
+        self.seen = set()
+        self.last_start = {}
+        self.last_reasoning = ""
+        self.flagged = 0
+
+    def observe(self, reasoning, calls):
+        reasons = set()
+        # shortcut: length cut-off separates "Let's keep reading." while paging from stuck thinking;
+        # revisit if a real loop repeats a short note.
+        if len(reasoning) >= 100 and reasoning == self.last_reasoning:
+            reasons.add("you repeated your previous reasoning word for word")
+        self.last_reasoning = reasoning
+        for name, arguments in calls:
+            if name == "edit_file":
+                self.seen.clear()
+                self.last_start.clear()
+                continue
+            if name in ("run_tests", "write_test"):
+                continue
+            try:
+                args = json.loads(arguments)
+            except (TypeError, ValueError):
+                args = arguments
+            key = (name, json.dumps(args, sort_keys=True))
+            if key in self.seen:
+                reasons.add(f"you repeated an identical {name} call")
+            self.seen.add(key)
+            if name == "read_file" and isinstance(args, dict):
+                start, previous = args.get("start_line"), self.last_start.get(args.get("path"))
+                if isinstance(start, int) and isinstance(previous, int) and 0 < start - previous <= 3:
+                    reasons.add("you are stepping through a file a line at a time; read_file returns up to "
+                                "64 lines and next_line null means the end of the file")
+                self.last_start[args.get("path")] = start
+        self.flagged += bool(reasons)
+        return sorted(reasons)
+
+
+def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, guard=None):
     messages = [{"role": "system", "content": system}, {"role": "user", "content": issue}]
     mode = {"enable_thinking": thinking != "off", "reasoning_effort": thinking}
     start = time.monotonic()
@@ -214,6 +275,16 @@ def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM):
             messages.append({"role": "tool", "tool_call_id": call["id"],
                              "content": json.dumps(outcome, ensure_ascii=False)})
             print(f"Turn {turn + 1}: {fn['name']}", flush=True)
+        if guard is not None:
+            reasons = guard.observe(message.get("reasoning_content") or "",
+                                    [(c["name"], c["arguments"]) for c in record["calls"]])
+            if reasons:
+                record["loop_flags"] = reasons
+                if guard.flagged > 1 + guard.stop_after:
+                    finish = "loop_stop"
+                    break
+                if guard.flagged == 1:
+                    messages.append({"role": "user", "content": LOOP_WARNING.format(reasons="; ".join(reasons))})
     return final, finish, tokens, time.monotonic() - start, trace
 
 
@@ -246,7 +317,7 @@ def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
 
 
 def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visible_reproducer=False, thinking="off",
-          workflow="baseline"):
+          workflow="baseline", loop_guard=False):
     from qualify_marshmallow import base_archive, extract_archive, load_case
 
     props = request("/props", timeout=10)
@@ -273,6 +344,9 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     if workflow == "self-test":
         prefix = "self-test-" + prefix
         system += SELF_TEST
+    guard = LoopGuard() if loop_guard else None
+    if guard:
+        prefix = "guard-" + prefix
     if file_hints:
         prefix = "hinted-" + prefix
     if visible_reproducer:
@@ -320,7 +394,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
             return runner.run(snapshot, selectors, seconds=min(18, math.floor(deadline - time.monotonic() - 5)))
 
         workspace = Workspace(visible, visible_tests, case.editable, case.tests, workflow == "self-test")
-        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system)
+        final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system,
+                                                          guard)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
                                      row["test_patch"].encode("utf-8"), runner, case.suite)
@@ -333,6 +408,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         "template_sha256": TEMPLATE_SHA, "server_build": props["build_info"], "context_tokens": slots[0]["n_ctx"],
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
         "visible_reproducer": reproducer, "workflow": workflow,
+        "loop_guard": None if guard is None else {"flagged_turns": [t["turn"] for t in trace if "loop_flags" in t]},
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
         "reasoning_turns": sum(bool(turn.get("message", {}).get("reasoning_content")) for turn in trace),
@@ -363,6 +439,8 @@ if __name__ == "__main__":
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
     parser.add_argument("--workflow", choices=("baseline", "edit-test", "self-test"), default="baseline")
+    parser.add_argument("--loop-guard", action="store_true",
+                        help="Warn once on repeated work, then stop after three more flagged turns")
     parser.add_argument("--max-budget", action="store_true",
                         help="Remove the token cap (context-bound only), allow 100 turns, 150 calls, 30 minutes")
     args = parser.parse_args()
@@ -377,6 +455,7 @@ if __name__ == "__main__":
         qualify(args.owner_dir.resolve(strict=True), args.dataset, case, runner)
     elif args.owner_dir is not None:
         pilot(args.owner_dir.resolve(strict=True), runner, case=case, dataset=args.dataset, file_hints=args.file_hint,
-              visible_reproducer=args.visible_reproducer, thinking=args.thinking, workflow=args.workflow)
+              visible_reproducer=args.visible_reproducer, thinking=args.thinking, workflow=args.workflow,
+              loop_guard=args.loop_guard)
     else:
         parser.error("Supply owner_dir or --contracts.")

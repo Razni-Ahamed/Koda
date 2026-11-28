@@ -87,6 +87,25 @@ The tool did not help.
 
 Two failure modes now dominate across both reasoning modes: misreading the requirement, and repetitive loops (thinking-off search loops, this read loop). A controller-side repetition guard addresses the second directly.
 
+## Loop guard
+
+`--loop-guard` flags a turn that repeats an identical non-test call since the last edit, repeats 100+ characters of reasoning word for word, or advances a read of the same file by 1–3 lines. The first flagged turn adds one controller message telling the model to edit and test, or finish with `STATUS: UNRESOLVED`. Three more flagged turns stop the run (`loop_stop`). Replayed offline over the nine recorded max-budget traces, it flagged exactly the four runs that never edited and none of the five that did. A first version also flagged short paging notes such as "Let's keep reading.", hence the length cut-off. The SQLFluff read loop turned out to be the model requesting lines past the end of a 370-line file and ignoring the error each turn.
+
+Live runs repeat the four looping configurations with the guard, at 96K context and `--max-budget`. Owner folders contain `-guard-`.
+
+| Fixture | Thinking, workflow | Finish | Tokens | Agent seconds | Turns | Flagged turns | Edits | Protected grade |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: | --- |
+| Marshmallow 1359 | Off, baseline | Loop stop | 1,842 | 70 | 35 | 25, 32–35 | 0 | 911 pass, 1 fail |
+| pvlib 1606 | Off, baseline | Turn limit | 4,516 | 213 | 100 | 46, 85 | 0 | 10 pass, 1 fail |
+| SQLFluff 1517 | Off, baseline | Loop stop | 4,346 | 183 | 91 | 82, 86, 89–91 | 0 | 56 pass, 3 fail |
+| SQLFluff 1517 | Medium, self-test | Wall timeout | 23,657 | 1,800 | 63 | 5 | 11 | 56 pass, 3 fail |
+
+- **Thinking off ignores the warning.** No run edited. The guard only ends hopeless runs sooner: Marshmallow stopped after 70 s instead of 205 s. Thinking off is not a useful mode for repository repair.
+- **Medium heeded the warning.** The SQLFluff loop broke at turn 5. The model found `delimited.py`, edited, and spent the rest of the 30 minutes in an edit-test cycle without finishing, so it made no claim. When two of its own tests failed, it **rewrote the tests to pass** instead of the code. Its own cases only varied `select id from tbl;;`, never three or more terminators.
+- The Marshmallow off run was first flagged at turn 25 live versus turn 16 in the replay, before any warning could differ. Runs at temperature 0 are not bit-identical across server sessions.
+
+Across all configurations the remaining failures are reasoning and implementation errors given the right evidence: a misread requirement (Marshmallow), a repair fitted to the single example (SQLFluff), and self-tests adjusted to match the code. The harness changes so far fixed the budget and loop problems but not these.
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
