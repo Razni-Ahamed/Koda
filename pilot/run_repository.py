@@ -14,7 +14,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 
-from repo_workspace import TOOLS, Workspace
+from repo_workspace import TOOLS, WRITE_TEST, Workspace
 from repository_cases import CASES, MARSHMALLOW, PVLIB, SQLFLUFF
 
 
@@ -43,6 +43,12 @@ EDIT_TEST = (
     "and the responsible code, make a small testable edit before searching more widely. "
     "Rerun the reproduction and a nearby regression check. Use any failure to revise your edit. "
     "In your final response, name exactly what you tested and identify any remaining uncertainty."
+)
+SELF_TEST = (
+    " The supplied example is only one instance of the reported problem. Before you finish with "
+    "STATUS: VERIFIED, use write_test to add tests for the variations the issue implies, such as other "
+    "inputs, repeated or boundary cases, and related options or settings, run them with run_tests, and "
+    "revise your edit until they pass. Your test files are not part of the submitted change."
 )
 
 
@@ -134,6 +140,15 @@ def contracts(runner):
         check("text" in package.dispatch("read_file", {"path": path, "start_line": 1}), "Nested test read")
         check("error" in package.dispatch("edit_file", {"path": path, "old": "1", "new": "2"}),
               "Accepted an edit to tests inside a source package")
+        own = {"name": "repair", "content": "from nested.calc import VALUE\n\ndef test_value():\n    assert VALUE == 2\n"}
+        check("error" in ws.dispatch("write_test", own), "Accepted a test write without opt-in")
+        writer = Workspace(root, runner.run, allow_test_writes=True)
+        check("error" in writer.dispatch("write_test", dict(own, name="../escape")), "Accepted an unsafe test name")
+        check(writer.dispatch("write_test", own) == {"written": "tests/test_koda_check_repair.py"}, "Own test write")
+        result = writer.dispatch("run_tests", {"selector": "tests/test_koda_check_repair.py"})
+        check(result["exit_code"] == 0 and writer.verified, result)
+        check(not writer.edits and writer.checks == ["tests/test_koda_check_repair.py"],
+              "Own tests must stay out of the graded patch")
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
@@ -255,6 +270,9 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     if workflow == "edit-test":
         prefix = "edit-test-" + prefix
         system += EDIT_TEST
+    if workflow == "self-test":
+        prefix = "self-test-" + prefix
+        system += SELF_TEST
     if file_hints:
         prefix = "hinted-" + prefix
     if visible_reproducer:
@@ -293,13 +311,15 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         if case != MARSHMALLOW:
             properties = tools[-1]["function"]["parameters"]["properties"]
             properties["selector"]["description"] = f"Relative path under {case.tests}/ with optional pytest node ID"
+        if workflow == "self-test":
+            tools.append(deepcopy(WRITE_TEST))
         save_json(report_dir, "prompt", {"system": system, "user": issue, "tools": tools})
         deadline = time.monotonic() + BUDGET["wall_seconds"]
 
         def visible_tests(snapshot, selectors):
             return runner.run(snapshot, selectors, seconds=min(18, math.floor(deadline - time.monotonic() - 5)))
 
-        workspace = Workspace(visible, visible_tests, case.editable, case.tests)
+        workspace = Workspace(visible, visible_tests, case.editable, case.tests, workflow == "self-test")
         final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
@@ -320,7 +340,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         "protected_passed": protected_passed,
         "solved": bool(patch) and protected_passed and finish == "terminal" and elapsed <= BUDGET["wall_seconds"],
         "unsupported_completion": claimed and (not workspace.verified or not protected_passed),
-        "changed_paths": sorted(workspace.edits), "visible_preflight": preflight,
+        "changed_paths": sorted(workspace.edits), "self_checks": workspace.checks, "visible_preflight": preflight,
         "protected_grade": grade, "final": final,
     }
     save_json(report_dir, "summary", summary)
@@ -342,7 +362,7 @@ if __name__ == "__main__":
     parser.add_argument("--file-hint", action="append", default=[], help="Add a path for a development diagnostic")
     parser.add_argument("--visible-reproducer", action="store_true", help="Expose the example as a visible test")
     parser.add_argument("--thinking", choices=("off", "medium"), default="off", help="Set the model reasoning mode")
-    parser.add_argument("--workflow", choices=("baseline", "edit-test"), default="baseline")
+    parser.add_argument("--workflow", choices=("baseline", "edit-test", "self-test"), default="baseline")
     parser.add_argument("--max-budget", action="store_true",
                         help="Remove the token cap (context-bound only), allow 100 turns, 150 calls, 30 minutes")
     args = parser.parse_args()

@@ -69,6 +69,24 @@ The pvlib repair guards the iteration limit for a zero-width search interval:
 
 One run per setting. These results diagnose behavior. They do not measure a solve rate.
 
+## Self-written tests
+
+The two unsupported claims above were not skipped checks. The Marshmallow run passed the full 912-test visible suite after its edit. The SQLFluff patch handled only the reported `;;` and still crashed on the protected `;;;;;;` and `;;select …` cases. In both, no visible test covered the missed requirement, and the model had no way to add one. `--workflow self-test` adds a `write_test` tool that creates `test_koda_check_<name>.py` in the test directory, plus an instruction to test the variations the issue implies before claiming `STATUS: VERIFIED`. These files never enter the graded patch. Same model, medium thinking, `--max-budget` and 96K context as the previous section. Owner folders start with `medium-max-budget-96k-reproducer-self-test-`.
+
+| Fixture | Finish | Tokens | Agent seconds | Turns | Own test files | Edits | Protected grade | Claimed verified |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Marshmallow 1359 | Finished | 5,057 | 162 | 17 | 1 | 1 | 911 pass, 1 fail | Yes, unsupported |
+| pvlib 1606 | Finished | 13,334 | 419 | 20 | 1 | 2 | 11 pass (solved) | Yes, supported |
+| SQLFluff 1517 | Turn limit | 9,734 | 309 | 100 | 0 | 0 | 56 pass, 3 fail | No |
+
+The tool did not help.
+
+- **Marshmallow: the model tested its own misunderstanding.** It wrote seven tests, including one asserting that a list's inner `DateTime` should *ignore* the schema's `datetimeformat` and fall back to ISO. The protected test requires the opposite. Its patch is byte-identical to both earlier medium patches. Self-written tests confirm what the model already believes. They cannot catch a misread requirement.
+- **pvlib was solved again**, with 2,173 fewer tokens than without the tool.
+- **SQLFluff fell into a degenerate loop.** From turn 5 it repeated the same 222-character reasoning every turn and read `sequence.py` one start line at a time (421, 422, 423, …) until the 100-turn limit. The run without the tool had edited `delimited.py`. At temperature 0 a small prompt change moved the trajectory into the loop.
+
+Two failure modes now dominate across both reasoning modes: misreading the requirement, and repetitive loops (thinking-off search loops, this read loop). A controller-side repetition guard addresses the second directly.
+
 ## Replay
 
 Use the [existing model and WSL setup](repository-pilot.md#run-on-the-windows-and-wsl-host). For each case create an owner directory with a Git repository named `source` containing the pinned commit. A depth-one fetch of the exact SHA suffices. Reuse the same verified development Parquet across cases. The [fixture definitions](../pilot/repository_cases.py) include the expected Git trees, test counts and visible checks.
