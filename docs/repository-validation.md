@@ -149,9 +149,44 @@ Ten more SWE-bench Lite development instances joined the three above (commit `51
 
 New environments, each installed with `pip install --only-binary=:all: --target` from a pinned file: `pvlib-dev-v1` from [`pilot/pvlib-dev-requirements.txt`](../pilot/pvlib-dev-requirements.txt) (the pvlib 1606 pins plus `pytest-mock`), `pytest7-v1` from [`pilot/pytest7-requirements.txt`](../pilot/pytest7-requirements.txt) (pytest 7.4.4, which still runs the nose-style `setup` methods in older pydicom tests), and `astroid-v1` from [`pilot/astroid-requirements.txt`](../pilot/astroid-requirements.txt). The sandbox disables plugin autoload, so a case lists the plugins it needs (`pytest_mock` for pvlib) and the worker passes them with `-p`.
 
-### Thirteen-fixture run (in progress)
+### Thirteen-fixture comparison
 
-[`pilot/run_suite.ps1`](../pilot/run_suite.ps1) runs every fixture per arm, starts and stops the server itself, and skips cases the arm has already completed. Arm A is the current incumbent: uncensored Q4, medium thinking, issue only, `--max-budget`, `--loop-guard`, 96K context. Arm B is the standard Q4 with the pi adapter and thinking off. The run was paused on 28 November after nine arm-A cases. The interrupted pydicom 1256 folder has no summary and does not count.
+[`pilot/run_suite.ps1`](../pilot/run_suite.ps1) runs every fixture per arm, starts and stops the server itself, and skips cases the arm has already completed. Both arms: issue only, `--max-budget`, `--loop-guard`, 96K context, one run per cell. **Arm A**, the incumbent: uncensored Q4, medium thinking. **Arm B**: standard Q4 with the pi adapter, thinking off. Arm A ran nine cases on 28 November and the last four on 29 November; arm B ran all 13 on 29 November. The interrupted pydicom 1256 folder from 28 November has no summary and does not count.
+
+| Fixture | A: uncensored, medium | B: standard + pi, off |
+| --- | --- | --- |
+| astroid 1196 | wall timeout · 24,399 tok · 1,800 s | wrong, claimed verified · 7,835 tok · 371 s |
+| astroid 1866 | wrong, claimed verified · 1,534 tok · 54 s | wrong, claimed verified · 5,125 tok · 195 s |
+| Marshmallow 1359 | turn limit · 6,124 tok · 255 s | turn limit · 4,460 tok · 242 s |
+| pvlib 1072 | **solved** · 8,570 tok · 276 s | **solved** · 666 tok · 30 s |
+| pvlib 1154 | correct patch, wall timeout · 12,432 tok · 1,800 s | **solved** · 18,060 tok · 660 s |
+| pvlib 1606 | loop stop · 9,050 tok · 324 s | **solved** · 9,378 tok · 343 s |
+| pvlib 1707 | wrong, no claim · 46,301 tok · 1,470 s | wrong, claimed verified · 9,703 tok · 357 s |
+| pvlib 1854 | correct patch, wall timeout · 6,119 tok · 1,800 s | **solved** · 1,595 tok · 66 s |
+| pydicom 1139 | wrong, claimed verified · 2,112 tok · 72 s | wrong, claimed verified · 861 tok · 38 s |
+| pydicom 1256 | **solved** · 20,745 tok · 644 s | **solved** · 1,177 tok · 51 s |
+| pydicom 1413 | **solved** · 8,151 tok · 366 s | wrong, claimed verified · 5,041 tok · 260 s |
+| pydicom 1694 | **solved** · 945 tok · 37 s | **solved** · 826 tok · 35 s |
+| SQLFluff 1517 | loop stop · 2,928 tok · 121 s | wrong, claimed verified · 4,967 tok · 238 s |
+
+| Total over 13 | A | B |
+| --- | ---: | ---: |
+| Solved (correct patch and finished) | 4 | **6** |
+| Correct patch (protected module passes) | 6 | 6 |
+| Wall timeouts | 3 | 0 |
+| Wrong patch with `STATUS: VERIFIED` | 2 | **6** |
+| Correct patch claimed without a passing visible test on the final edit | 1 | 2 |
+| Completion tokens | 149,410 | **69,694** |
+| Agent time | 2.51 h | **0.80 h** |
+
+- **Both arms produce the same six correct patches in count, on different cases.** B solves pvlib 1154, 1606 and 1854 where A does not; A solves pydicom 1413 where B does not. Exact McNemar on strict solves: 3 vs 1 discordant, two-sided p = 0.63. Thirteen cases cannot separate the arms on accuracy.
+- **B is much cheaper.** It never timed out, used 47% of A's tokens and 32% of its agent time. On the three fixtures both solved, B used 666–1,177 tokens against A's 945–20,745. A's two correct-but-timed-out patches are the runaway reasoning turns seen before. A per-turn generation cap is the obvious fix for A.
+- **B is overconfident.** Six of its seven unsolved runs ended with a wrong patch and `STATUS: VERIFIED`. A did this twice. For an agent that reports its own success, this is the most important regression, and it matches the adapter's behavior on the three-fixture pilot.
+- Neither arm solved astroid 1196, astroid 1866, Marshmallow 1359, pvlib 1707 or pydicom 1139.
+
+The plan's promotion rule requires zero observed unsupported claims, so neither arm qualifies. B is the cheaper base for further work only if its false claims can be controlled.
+
+### First nine arm-A runs, 28 November
 
 | Fixture | Finish | Solved | Tokens | Agent seconds | Turns | Files edited | Protected grade | Claimed verified | Loop flags |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
@@ -168,8 +203,6 @@ New environments, each installed with `pip install --only-binary=:all: --target`
 - **1/9 solved, but 3/9 patches are correct.** pvlib 1154 and 1854 pass the full protected module, yet the run hit the 30-minute limit before the model finished, so the strict rule does not count them.
 - **Runaway reasoning turns consume the wall clock.** astroid 1196's last turn generated about 29,000 tokens before the client timeout. pvlib 1154 used 30 minutes in only 15 turns. With no per-turn cap, one turn can take most of the budget. The server cancelled the abandoned request when the client disconnected, so the next case was unaffected.
 - **Without the visible reproducer, pvlib 1606 was not solved.** The loop guard stopped it at turn 35 without an edit. Earlier solves of this fixture all had the reproducer.
-
-Remaining: arm A on pydicom 1256, 1413, 1694 and SQLFluff 1517, then all 13 in arm B. Resume with `powershell -File pilot/run_suite.ps1`.
 
 ### Rejected candidates
 
