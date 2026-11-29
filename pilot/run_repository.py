@@ -162,6 +162,32 @@ def contracts(runner):
     check(guard.observe("a", [search]) == ["you repeated an identical search_text call"], "Missed a repeat call")
     check(len(guard.observe("b", [read(66)])) == 1, "Missed line-by-line reading")
     check(not guard.observe("c", [("edit_file", "{}"), search, read(1)]) and guard.flagged == 3, "Edit must reset")
+
+    def fake_server(replies):  # stands in for the model server: a 10-token prompt, then scripted replies
+        script = iter(replies)
+
+        def fake(path, data=None, timeout=0):
+            if path == "/apply-template":
+                return {"prompt": "p"}
+            if path == "/tokenize":
+                return {"tokens": [0] * 10}
+            reason, content = next(script)
+            return {"choices": [{"finish_reason": reason, "message": {"role": "assistant", "content": content}}],
+                    "usage": {"completion_tokens": 5}}
+        return fake
+
+    real = globals()["request"]
+    try:
+        globals()["request"] = fake_server([("length", "x"), ("stop", "done. STATUS: UNRESOLVED")])
+        final, finish, _, _, trace = run_agent(ws, "issue", 50, "off", turn_cap=5)
+        check(finish == "terminal" and trace[0].get("turn_cut") and final.startswith("done"), "Cut turn retry")
+        globals()["request"] = fake_server([("length", "x")] * 3)
+        check(run_agent(ws, "issue", 50, "off", turn_cap=5)[1] == "inference_limit", "Three cuts must stop")
+        globals()["request"] = fake_server([("length", "x")])
+        result = run_agent(ws, "issue", 46, "off", turn_cap=5)  # room 4 < cap: a context cut, not a turn cut
+        check(result[1] == "inference_limit" and not result[4][0].get("turn_cut"), "Context cut treated as turn cut")
+    finally:
+        globals()["request"] = real
     print("PASS: confined paths, directory search, nested edit, failure recovery, isolated tests, timeout, output cap")
 
 
@@ -214,12 +240,19 @@ class LoopGuard:
         return sorted(reasons)
 
 
-def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, guard=None):
+TURN_CUT_NOTE = (
+    "Controller note: your previous reply passed the {cap}-token limit for a single turn and was discarded. "
+    "Reason briefly, then call one tool, or finish with your final answer and STATUS line."
+)
+
+
+def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, guard=None, turn_cap=None):
     messages = [{"role": "system", "content": system}, {"role": "user", "content": issue}]
     mode = {"enable_thinking": thinking != "off", "reasoning_effort": thinking}
     start = time.monotonic()
     deadline = start + BUDGET["wall_seconds"]
     tokens = 0
+    cuts = 0  # consecutive turns discarded at the per-turn cap
     calls_used = 0
     finish = "turn_limit"
     trace = []
@@ -240,10 +273,11 @@ def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, g
                                 timeout=max(0.1, deadline - time.monotonic()))
             prompt_tokens = len(tokenized["tokens"])
             record["prompt_tokens"] = prompt_tokens
-            limit = min(BUDGET["completion_tokens"] - tokens, context - prompt_tokens - 32)
-            if limit < 1:
+            room = min(BUDGET["completion_tokens"] - tokens, context - prompt_tokens - 32)
+            if room < 1:
                 finish = "context_exhausted"
                 break
+            limit = min(room, turn_cap) if turn_cap else room
             response = request("/v1/chat/completions", dict(body, max_tokens=limit),
                                timeout=max(0.1, deadline - time.monotonic()))
         except (TimeoutError, URLError) as exc:
@@ -254,6 +288,16 @@ def run_agent(workspace, issue, context, thinking, tools=TOOLS, system=SYSTEM, g
         message = choice["message"]
         tokens += response["usage"]["completion_tokens"]
         record.update(message=message, usage=response["usage"], stop=choice["finish_reason"])
+        if choice["finish_reason"] == "length" and limit < room:
+            # Cut by the per-turn cap, not by context or budget: drop the partial reply and ask for a short one.
+            record["turn_cut"] = True
+            cuts += 1
+            if cuts >= 3:
+                finish = "inference_limit"
+                break
+            messages.append({"role": "user", "content": TURN_CUT_NOTE.format(cap=turn_cap)})
+            continue
+        cuts = 0
         messages.append(message)
         if choice["finish_reason"] == "length":
             finish = "inference_limit"
@@ -318,7 +362,7 @@ def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
 
 
 def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visible_reproducer=False, thinking="off",
-          workflow="baseline", loop_guard=False):
+          workflow="baseline", loop_guard=False, turn_cap=None):
     from qualify_marshmallow import base_archive, extract_archive, load_case
 
     props = request("/props", timeout=10)
@@ -349,6 +393,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
     guard = LoopGuard() if loop_guard else None
     if guard:
         prefix = "guard-" + prefix
+    if turn_cap:
+        prefix = f"cap{turn_cap // 1024}k-" + prefix
     if any(adapter["scale"] for adapter in adapters):
         prefix = "lora-" + prefix
     if file_hints:
@@ -399,7 +445,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
 
         workspace = Workspace(visible, visible_tests, case.editable, case.tests, workflow == "self-test")
         final, finish, tokens, elapsed, trace = run_agent(workspace, issue, slots[0]["n_ctx"], thinking, tools, system,
-                                                          guard)
+                                                          guard, turn_cap)
         save_json(report_dir, "trace", trace)
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
                                      row["test_patch"].encode("utf-8"), runner, case.suite)
@@ -414,6 +460,7 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         "budget": BUDGET, "thinking": thinking, "temperature": 0, "seed": 42, "file_hints": list(file_hints),
         "visible_reproducer": reproducer, "workflow": workflow,
         "loop_guard": None if guard is None else {"flagged_turns": [t["turn"] for t in trace if "loop_flags" in t]},
+        "turn_cap": turn_cap, "cut_turns": [t["turn"] for t in trace if t.get("turn_cut")],
         "issue_sha256": hashlib.sha256(issue.encode()).hexdigest(), "finish": finish,
         "agent_wall_seconds": round(elapsed, 3), "completion_tokens": tokens,
         "reasoning_turns": sum(bool(turn.get("message", {}).get("reasoning_content")) for turn in trace),
@@ -446,6 +493,7 @@ if __name__ == "__main__":
     parser.add_argument("--workflow", choices=("baseline", "edit-test", "self-test"), default="baseline")
     parser.add_argument("--loop-guard", action="store_true",
                         help="Warn once on repeated work, then stop after three more flagged turns")
+    parser.add_argument("--turn-tokens", type=int, help="Cap generation per turn; a cut reply is discarded and retried")
     parser.add_argument("--max-budget", action="store_true",
                         help="Remove the token cap (context-bound only), allow 100 turns, 150 calls, 30 minutes")
     args = parser.parse_args()
@@ -462,6 +510,6 @@ if __name__ == "__main__":
     elif args.owner_dir is not None:
         pilot(args.owner_dir.resolve(strict=True), runner, case=case, dataset=args.dataset, file_hints=args.file_hint,
               visible_reproducer=args.visible_reproducer, thinking=args.thinking, workflow=args.workflow,
-              loop_guard=args.loop_guard)
+              loop_guard=args.loop_guard, turn_cap=args.turn_tokens)
     else:
         parser.error("Supply owner_dir or --contracts.")
