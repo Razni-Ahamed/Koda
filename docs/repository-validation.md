@@ -186,6 +186,44 @@ New environments, each installed with `pip install --only-binary=:all: --target`
 
 The plan's promotion rule requires zero observed unsupported claims, so neither arm qualifies. B is the cheaper base for further work only if its false claims can be controlled.
 
+### Per-turn generation cap
+
+`--turn-tokens N` (commit `fa5c617`) caps a single model reply. A reply cut by the cap is discarded and replaced by a controller note asking for brief reasoning and one tool call or a final answer. Three consecutive cuts end the run. A reply that stops because the context is full is not treated as a cap cut. **Arm C** is arm A plus `--turn-tokens 8192`. In arm A's solved runs the largest turn was 2,729 tokens, except pydicom 1256's 13,690-token final answer. The cap is about five minutes of generation.
+
+| Fixture | A | C (A + 8K cap) | B |
+| --- | --- | --- | --- |
+| astroid 1196 | wall timeout · 24,399 tok · 1,800 s | wrong, claimed verified · 20,587 tok · 692 s | wrong, claimed verified · 7,835 tok · 371 s |
+| astroid 1866 | wrong, claimed verified · 1,534 tok · 54 s | wrong, claimed verified · 1,507 tok · 52 s | wrong, claimed verified · 5,125 tok · 195 s |
+| Marshmallow 1359 | turn limit · 6,124 tok · 255 s | wrong, claimed verified · 36,326 tok · 1,189 s · 2 cuts | turn limit · 4,460 tok · 242 s |
+| pvlib 1072 | **solved** · 8,570 tok · 276 s | **solved** · 8,558 tok · 269 s | **solved** · 666 tok · 30 s |
+| pvlib 1154 | correct, wall timeout · 12,432 tok · 1,800 s | **solved** · 43,658 tok · 1,358 s · 3 cuts | **solved** · 18,060 tok · 660 s |
+| pvlib 1606 | loop stop · 9,050 tok · 324 s | correct, infrastructure error · 22,121 tok · 726 s · 1 cut | **solved** · 9,378 tok · 343 s |
+| pvlib 1707 | wrong, no claim · 46,301 tok · 1,470 s | wrong, claimed verified · 48,433 tok · 1,517 s · 3 cuts | wrong, claimed verified · 9,703 tok · 357 s |
+| pvlib 1854 | correct, wall timeout · 6,119 tok · 1,800 s | **solved** · 19,946 tok · 616 s · 1 cut | **solved** · 1,595 tok · 66 s |
+| pydicom 1139 | wrong, claimed verified · 2,112 tok · 72 s | wrong, claimed verified · 2,069 tok · 71 s | wrong, claimed verified · 861 tok · 38 s |
+| pydicom 1256 | **solved** · 20,745 tok · 644 s | correct, wall timeout · 56,705 tok · 1,800 s · 4 cuts | **solved** · 1,177 tok · 51 s |
+| pydicom 1413 | **solved** · 8,151 tok · 366 s | correct, loop stop · 12,930 tok · 601 s | wrong, claimed verified · 5,041 tok · 260 s |
+| pydicom 1694 | **solved** · 945 tok · 37 s | **solved** · 942 tok · 34 s | **solved** · 826 tok · 35 s |
+| SQLFluff 1517 | loop stop · 2,928 tok · 121 s | loop stop · 3,540 tok · 161 s | wrong, claimed verified · 4,967 tok · 238 s |
+
+| Total over 13 | A | C | B |
+| --- | ---: | ---: | ---: |
+| Solved | 4 | 4 | **6** |
+| Correct patch | 6 | **7** | 6 |
+| Wall timeouts | 3 | 1 | **0** |
+| Wrong patch with `STATUS: VERIFIED` | **2** | 5 | 6 |
+| Completion tokens | 149,410 | 277,322 | **69,694** |
+| Agent time | 2.51 h | 2.52 h | **0.80 h** |
+| Cut turns | – | 14 | – |
+
+- **The cap converted both timed-out correct patches into solves** (pvlib 1154, 1854) and cut wall timeouts from three to one.
+- **It lost two solves.** On pydicom 1256 the model's long final answer hit the cap four times in a row and the run timed out with a correct patch in place: the cut note did not make the next reply shorter. pydicom 1413 was never cut: it made a correct edit at turn 16, kept working, and the loop guard stopped it at turn 46 for repeated reasoning. That is run-to-run variation, not the cap.
+- **Net strict solves are unchanged (4 vs 4, exact McNemar p = 1.0).** Correct patches rose by one.
+- **More false claims and more tokens.** Runs that A abandoned at the wall clock now finish, and three of them finish with a wrong patch and `STATUS: VERIFIED`. Discarded replies also cost tokens: 277K versus 149K.
+- **pvlib 1606 ended on an infrastructure error.** After 726 s a request to the local server failed with a Windows connection timeout (`WinError 10060`), after the model had already made a correct patch. The run counts as unsolved. A predeclared rule for retrying infrastructure failures is still missing.
+
+**Decision: do not adopt the 8K cap as the default.** It fixes the failure it targeted but does not move the primary metric, and it worsens false completion. Across A and C the model reached a correct patch at least once on seven fixtures: pvlib 1072, 1154, 1606 and 1854, and pydicom 1256, 1413 and 1694. Neither arm produced one on the other six. The binding problems are finishing cleanly after a correct edit and refusing to claim success on a wrong one. Both are judgment errors, which points to Stage 3.
+
 ### First nine arm-A runs, 28 November
 
 | Fixture | Finish | Solved | Tokens | Agent seconds | Turns | Files edited | Protected grade | Claimed verified | Loop flags |

@@ -1,6 +1,6 @@
 # Run every development fixture in one or more arms. Each arm starts and stops its own model server.
 # Resumable: a case is skipped when the arm already has a completed run (summary.json) for it.
-# Usage from the repository root:  powershell -File pilot/run_suite.ps1 [-Arms A,B]
+# Usage from the repository root:  powershell -File pilot/run_suite.ps1 [-Arms A,B,C]
 param([string[]]$Arms = @('A', 'B'))
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $py = 'evaluation-owner/marshmallow-1359/.venv/Scripts/python.exe'
@@ -20,6 +20,8 @@ $defs = @{
            Prefix = 'medium-max-budget-96k-guard-uncensored-q4-' }
     B = @{ Name = 'B-standard-pi-off'; Model = 'standard-q4'; Lora = $adapter; Thinking = 'off'
            Prefix = 'max-budget-96k-lora-guard-standard-q4-' }
+    C = @{ Name = 'C-uncensored-medium-cap8k'; Model = 'uncensored-q4'; Lora = ''; Thinking = 'medium'
+           Prefix = 'medium-max-budget-96k-cap8k-guard-uncensored-q4-'; Extra = @('--turn-tokens', '8192') }
 }
 foreach ($key in $Arms) {
     $arm = $defs[$key]
@@ -38,7 +40,7 @@ foreach ($key in $Arms) {
         Write-Output "===== $($arm.Name) $case $(Get-Date -Format HH:mm:ss)"
         & $py pilot/run_repository.py "evaluation-owner/$case" --case $case --dataset $dataset `
             --python-root $root --packages "$koda/$($pkgs[$case])" `
-            --thinking $arm.Thinking --max-budget --loop-guard 2>&1 | Select-String -NotMatch '^Turn \d+:'
+            --thinking $arm.Thinking --max-budget --loop-guard @($arm.Extra) 2>&1 | Select-String -NotMatch '^Turn \d+:'
         Write-Output "exit=$LASTEXITCODE"
     }
     Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force
