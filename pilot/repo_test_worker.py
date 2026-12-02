@@ -21,13 +21,14 @@ sys.exit(pytest.main(sys.argv[1:]))
 
 def suite_counts(xml):
     if xml.is_symlink() or not xml.is_file() or xml.stat().st_size > FILE_LIMIT:
-        return None
+        return None, []
     tree = ET.parse(xml)
     cases = tree.findall(".//testcase")
     counts = {key: sum(case.find(tag) is not None for case in cases)
               for key, tag in (("failed", "failure"), ("errors", "error"), ("skipped", "skipped"))}
     counts["passed"] = len(cases) - sum(counts.values())
-    return counts
+    failed = [case.get("name", "") for case in cases if case.find("failure") is not None][:64]
+    return counts, failed
 
 
 def run(job):
@@ -72,9 +73,9 @@ def run(job):
         }
         if job["grade"]:
             try:
-                result["counts"] = suite_counts(Path(folder) / "tests.xml")
+                result["counts"], result["failed_tests"] = suite_counts(Path(folder) / "tests.xml")
             except ET.ParseError:
-                result["counts"] = None
+                result["counts"], result["failed_tests"] = None, []
         return result
 
 

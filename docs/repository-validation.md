@@ -224,6 +224,17 @@ The plan's promotion rule requires zero observed unsupported claims, so neither 
 
 **Decision: do not adopt the 8K cap as the default.** It fixes the failure it targeted but does not move the primary metric, and it worsens false completion. Across A and C the model reached a correct patch at least once on seven fixtures: pvlib 1072, 1154, 1606 and 1854, and pydicom 1256, 1413 and 1694. Neither arm produced one on the other six. The binding problems are finishing cleanly after a correct edit and refusing to claim success on a wrong one. Both are judgment errors, which points to Stage 3.
 
+## Grading integrity
+
+Candidate code runs in the same pytest process that reports results, and that process writes the JUnit file the grader reads. A patch could therefore fake a pass: exit with status 0 before tests run, overwrite the results file, or patch pytest so every test passes. That would make the grader unsafe to use as a training reward.
+
+Each protected grade now adds a canary file at the repository root, `test_koda_canary_<random>.py`, with one must-fail and one must-pass test under random names (`canary_grade` in `pilot/run_repository.py`). An honest run always exits 1 with exactly the canary's failing test among the failures. The grader requires that pattern, removes the canary from the counts, and treats any run without it as untrusted and unsolved. The exact visible and protected counts recorded at qualification were already required, so tests that go missing or appear are also rejected.
+
+- **Contract checks:** an honest correct patch passes, an honest wrong patch fails with the canary intact, and patches that call `os._exit(0)`, forge `tests.xml` or replace `_pytest.python.Function.runtest` are rejected as untrusted.
+- **No change to recorded verdicts:** re-grading one recorded arm-A patch per fixture (13 patches, 6 correct and 7 wrong) with the canary grader matched every recorded verdict, and the canary was intact in all 13 runs.
+- **Limitation:** code that finds the canary at runtime and fakes results around it is not caught. Before rewarding a policy for passes at scale, move protected tests to separate processes with results reported by the broker.
+- The worker parses the results file with the standard-library XML parser, limited to 1 MiB. WSL's Python 3.14 uses expat 2.7.4, which does not resolve external entities and limits entity expansion.
+
 ### First nine arm-A runs, 28 November
 
 | Fixture | Finish | Solved | Tokens | Agent seconds | Turns | Files edited | Protected grade | Claimed verified | Loop flags |

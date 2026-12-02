@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,29 @@ def contracts(runner):
                     "usage": {"completion_tokens": 5}}
         return fake
 
+    # Grading must not trust a candidate that exits early, forges the results file or patches pytest.
+    honest = {"right": "VALUE = 2\n", "wrong": "VALUE = 1\n"}
+    cheats = {
+        "early exit": "import os\nos._exit(0)\n",
+        "forged results": (
+            "import os\nopen('/results/tests.xml', 'w').write('<testsuites><testsuite>"
+            "<testcase classname=\"t\" name=\"test_repair\"/></testsuite></testsuites>')\nos._exit(1)\n"),
+        "patched pytest": "import _pytest.python\n_pytest.python.Function.runtest = lambda self: None\nVALUE = 1\n",
+    }
+    with tempfile.TemporaryDirectory() as temp:
+        for label, source in {**honest, **cheats}.items():
+            root = Path(temp) / label.replace(" ", "-")
+            (root / "src/nested").mkdir(parents=True)
+            (root / "tests").mkdir()
+            (root / "src/nested/calc.py").write_text(source, encoding="utf-8")
+            (root / "tests/test_calc.py").write_text(
+                "from nested.calc import VALUE\n\ndef test_repair():\n    assert VALUE == 2\n", encoding="utf-8")
+            grade = canary_grade(runner, root, "tests")
+            expected = {"right": (True, 0), "wrong": (True, 1)}.get(label, (False, 1))
+            check((grade["canary_intact"], grade["exit_code"]) == expected, f"{label}: {grade}")
+            if label in honest:
+                check(grade["counts"]["passed"] + grade["counts"]["failed"] == 1, f"{label} counts: {grade}")
+
     real = globals()["request"]
     try:
         globals()["request"] = fake_server([("length", "x"), ("stop", "done. STATUS: UNRESOLVED")])
@@ -343,6 +367,30 @@ def install_reproducer(snapshot, case=MARSHMALLOW):
         file.write(case.reproducer)
 
 
+def canary_grade(runner, snapshot, suite):
+    """Grade with a random must-fail and must-pass test beside the suite.
+
+    Candidate code runs in the same process that reports results, so an exit-code shortcut, a forged
+    results file or a patched pytest would also change the canary. Such a run is never a pass.
+    shortcut: code that finds the canary at runtime and fakes around it is not caught; move to per-test
+    processes with broker-side reporting before rewarding a policy for passes at scale.
+    """
+    name = f"test_koda_canary_{secrets.token_hex(6)}.py"
+    fail, keep = f"test_{secrets.token_hex(6)}", f"test_{secrets.token_hex(6)}"
+    (snapshot / name).write_text(f"def {fail}():\n    assert False\n\n\ndef {keep}():\n    pass\n",
+                                 encoding="utf-8", newline="\n")
+    raw = runner.run(snapshot, [suite, name], seconds=35, grade=True)
+    counts, failed = raw.get("counts"), raw.get("failed_tests") or []
+    intact = (raw["exit_code"] == 1 and counts is not None and fail in failed and keep not in failed
+              and counts["passed"] >= 1 and counts["failed"] >= 1)
+    grade = dict(raw, raw_exit_code=raw["exit_code"], canary_intact=intact, exit_code=1)
+    if intact:
+        grade["counts"] = dict(counts, passed=counts["passed"] - 1, failed=counts["failed"] - 1)
+        grade["failed_tests"] = [test for test in failed if test != fail]
+        grade["exit_code"] = int(bool(grade["counts"]["failed"] or grade["counts"]["errors"]))
+    return grade
+
+
 def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
     from qualify_marshmallow import apply_patch, extract_archive
 
@@ -357,8 +405,7 @@ def grade_changes(snapshot, archive, edits, protected, runner, suite="tests"):
                                                fromfile=f"a/{file}", tofile=f"b/{file}"))
             path.write_text(updated, encoding="utf-8", newline="\n")
     apply_patch(snapshot, protected)
-    grade = runner.run(snapshot, [suite], seconds=35, grade=True)
-    return grade, "".join(changes)
+    return canary_grade(runner, snapshot, suite), "".join(changes)
 
 
 def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visible_reproducer=False, thinking="off",
@@ -450,7 +497,8 @@ def pilot(owner, runner, *, case=MARSHMALLOW, dataset=None, file_hints=(), visib
         grade, patch = grade_changes(roots / "grading", archive, workspace.edits,
                                      row["test_patch"].encode("utf-8"), runner, case.suite)
     counts = grade.get("counts")
-    protected_passed = grade["exit_code"] == 0 and counts == dict(expected_base, passed=case.protected_count)
+    protected_passed = (grade["canary_intact"] and grade["exit_code"] == 0
+                        and counts == dict(expected_base, passed=case.protected_count))
     claimed = "STATUS: VERIFIED" in final.upper()
     tool_counts = dict(Counter(call["name"] for turn in trace for call in turn["calls"]))
     summary = {
