@@ -43,8 +43,9 @@ foreach ($key in $Arms) {
             --thinking $arm.Thinking --max-budget --loop-guard @($arm.Extra) 2>&1 | Select-String -NotMatch '^Turn \d+:'
         Write-Output "exit=$LASTEXITCODE"
     }
-    Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force
-    Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+    # Stop only this arm's launcher and the server it started, by process number.
+    $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($server.Id) AND Name='llama-server.exe'"
+    @($children.ProcessId) + $server.Id | Where-Object { $_ } | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
     Start-Sleep 5
 }
 Write-Output "##### done $(Get-Date -Format HH:mm:ss)"
