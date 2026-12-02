@@ -34,6 +34,19 @@ Loading took 39–42 s and 17.36 GiB of GPU memory. Every step had finite loss a
 - **Host memory is as tight as GPU memory.** Unsloth moves checkpointed activations to host memory, so longer text uses more of it.
 - **Loss values are not evidence of learning.** The text is this repository's own code repeated.
 
+### With WSL at 24 GB
+
+The same test after raising the WSL limit from 16 GB to 24 GB, with Windows free memory sampled from the host. Windows had 15.8 GB free before the run.
+
+| Tokens | GPU free | Lowest WSL available | Lowest Windows free | Step |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 3.21 GiB | 15.11 GiB | 0.3 GB | 25.9 s (first step) |
+| 4,096 | 3.05 GiB | 11.18 GiB | 0.4 GB | 16.7 s |
+| 6,144 | 2.22 GiB | 10.30 GiB | 1.6 GB | 14.5 s |
+| 8,192 | 1.11 GiB | 2.39 GiB | 0.2 GB | 42.5 s |
+
+WSL had more room, but Windows fell to nearly zero free memory and its page file grew to 12.5 GB. Loading took 108 s instead of 39-42 s. The 4,096 step took 16.7 s instead of 9.0 s, and 8,192 took 42.5 s instead of 19.2 s. The WSL figures count file cache as available, while Windows counts it as used, so the likely cause is WSL caching the 52 GB model files. That cause was not isolated. The 24 GB limit is not usable with about 16 GB free on Windows. 8,192 tokens is still limited by the GPU.
+
 ## Consequence for the data
 
 Of 23 recorded runs that reached a correct patch, the final conversation was 3,733 to 35,751 tokens, with a median of 20,279. Four fit in 4,096 tokens, five in 8,192 and eight in 16,384. Full conversations cannot be the training unit at the working limit. Use short decision points instead: the evidence needed, then one supervised action, such as the edit, the stop, or the honest final status.
