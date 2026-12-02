@@ -12,7 +12,11 @@ import xml.etree.ElementTree as ET
 
 OUTPUT_LIMIT = 2800
 FILE_LIMIT = 1024 * 1024
-PYTEST_DRIVER = """import site, sys
+# Drops the implicit '' (current directory) entry like python -P, which Python 3.9 lacks.
+PYTEST_DRIVER = """import sys
+if sys.path and sys.path[0] == '':
+    del sys.path[0]
+import site
 site.addsitedir('/opt/koda-packages')
 import pytest
 sys.exit(pytest.main(sys.argv[1:]))
@@ -37,6 +41,8 @@ def run(job):
             "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--clearenv",
             "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
             "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
+            # A private /proc (own PID namespace) lets runtimes that load libpython via $ORIGIN start.
+            "--proc", "/proc",
             "--ro-bind", job["python_root"], "/opt/koda-python",
             "--ro-bind", job["packages"], "/opt/koda-packages",
             "--ro-bind", job["snapshot"], "/work", "--chdir", "/work",
@@ -49,7 +55,8 @@ def run(job):
             cmd.extend(["--bind", folder, "/results"])
         cmd.extend([
             "--", "/usr/bin/prlimit", "--as=805306368", "--cpu=20", f"--fsize={FILE_LIMIT}",
-            "--nofile=64", "--", "/opt/koda-python/bin/python3.12", "-P", "-B",
+            # python3 resolves to the mounted runtime's own version, so older repositories can use an older Python.
+            "--nofile=64", "--", "/opt/koda-python/bin/python3", "-B",
             "-c", PYTEST_DRIVER, "-q", "-o", "addopts=", "-p", "no:cacheprovider", "--tb=short",
             # Autoload is off, so plugins a fixture needs (e.g. pytest_mock) are named per case.
             *[arg for plugin in job.get("plugins", ()) for arg in ("-p", plugin)],
